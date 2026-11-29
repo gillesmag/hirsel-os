@@ -2634,26 +2634,104 @@ impl HirselShell {
 
     async fn eval_repl_line(&mut self, raw_line: &str) -> serde_json::Value {
         let line = raw_line.trim();
+
+        // Multi-line `:paste` buffering mode — collect raw lines verbatim until `:end` (or Ctrl-D) / `:cancel` (or Ctrl-C)!
+        if self.repl.paste_active {
+            if line == ":cancel" || line == ":abort" {
+                self.repl.paste_active = false;
+                self.shell_state.paste_active = false;
+                self.repl.paste_target_unit = None;
+                self.repl.paste_buf.clear();
+                return serde_json::json!({ "ok": true, "paste_cancelled": true });
+            }
+            if line == ":end" || line == ":done" || line == ":run" {
+                let pasted = std::mem::take(&mut self.repl.paste_buf).join("\n");
+                let target = self.repl.paste_target_unit.take();
+                self.repl.paste_active = false;
+                self.shell_state.paste_active = false;
+                if pasted.trim().is_empty() {
+                    return serde_json::json!({ "ok": true, "note": "paste buffer was empty" });
+                }
+                let has_main = pasted.lines().any(|l| {
+                    let t = l.trim_start();
+                    t.starts_with("pub fn main(") || t.starts_with("fn main(")
+                });
+                if let Some(unit_name) = target {
+                    let src = if has_main {
+                        pasted
+                    } else {
+                        self.repl.build_source(None, Some(&pasted))
+                    };
+                    return self.compile_hirsel_unit(&unit_name, &src).await;
+                }
+                let candidate = if has_main {
+                    pasted.clone()
+                } else {
+                    self.repl.build_source(None, Some(&pasted))
+                };
+                let res = self.run_hirsel(&candidate, false, None).await;
+                if res["ok"].as_bool() == Some(true) && !has_main {
+                    self.repl.stmts.push(pasted);
+                }
+                return res;
+            }
+            self.repl.paste_buf.push(raw_line.to_string());
+            return serde_json::json!({
+                "ok": true,
+                "paste_buffered": true,
+                "line_no": self.repl.paste_buf.len(),
+            });
+        }
+
         if line.is_empty() {
             return serde_json::json!({ "ok": true, "repl": self.repl.state_json() });
         }
         self.repl.history.push(line.to_string());
 
-        // Meta REPL commands (`:exit`, `:unit <name>`, `:save <name>`, `:run <name> ...`, `:units`, `:show`, `:clear`, `:undo`, `:drop <name>`, `:help`)
+        // Meta REPL commands (`:paste [name]`, `:exit`, `:unit <name>`, `:save <name>`, `:run <name> ...`, `:units`, `:show`, `:clear`, `:undo`, `:drop <name>`, `:help`)
+        if line == ":paste" {
+            self.repl.active = true;
+            self.shell_state.repl_active = true;
+            self.repl.paste_active = true;
+            self.shell_state.paste_active = true;
+            self.repl.paste_target_unit = None;
+            self.repl.paste_buf.clear();
+            return serde_json::json!({ "ok": true, "paste_started": true });
+        }
+        if let Some(rest) = line.strip_prefix(":paste ") {
+            let name = rest.trim().to_string();
+            if !HirselReplState::is_valid_unit_name(&name) {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("invalid unit name `{name}` (use letters, digits, `_`, `-`)")
+                });
+            }
+            self.repl.active = true;
+            self.shell_state.repl_active = true;
+            self.repl.paste_active = true;
+            self.shell_state.paste_active = true;
+            self.repl.paste_target_unit = Some(name.clone());
+            self.repl.paste_buf.clear();
+            return serde_json::json!({ "ok": true, "paste_started": true, "target_unit": name });
+        }
         if line == ":exit" || line == ":q" || line == "exit" || line == "quit" {
             self.repl.active = false;
             self.shell_state.repl_active = false;
+            self.repl.paste_active = false;
+            self.shell_state.paste_active = false;
+            self.repl.paste_buf.clear();
             return serde_json::json!({ "ok": true, "mode": "shell", "note": "Exited Hirsel REPL -> hirsel-sh" });
         }
         if line == ":help" || line == ":?" {
             return serde_json::json!({
                 "ok": true,
                 "commands": {
+                    ":paste [name]": "Enter multi-line paste mode (`:end`/Ctrl-D to run or compile unit, `:cancel`/Ctrl-C to abort)",
                     "fn / struct / enum / type": "Define reusable Hirsel declarations in REPL session",
                     "let x = ...": "Add persistent binding to REPL session",
                     "<stmt>": "Evaluate immediately against live OS state (`os.*`)",
                     ":unit <name> / :save <name>": "Compile current REPL session into a runnable shell Unit (0ms run!)",
-                    ":run <name> [args...]": "Run a compiled unit immediately",
+                    "<name> [args...] / :run <name>": "Run a compiled unit immediately",
                     ":units": "List all dynamically compiled runnable units",
                     ":show": "Show accumulated REPL Hirsel source",
                     ":undo": "Pop last REPL binding/declaration",
@@ -2777,13 +2855,26 @@ impl HirselShell {
         }
         let target_cols = cols_override.unwrap_or(self.shell_state.current_cols);
         let trimmed = raw.trim();
-        self.shell_state.record_history(trimmed);
-        let prompt_prefix = if self.repl.active { "repl › " } else { "› " };
-        let prompt_line = format!("{prompt_prefix}{trimmed}");
+        if !self.repl.paste_active {
+            self.shell_state.record_history(trimmed);
+        }
+        let prompt_prefix = if self.repl.paste_active {
+            "│ "
+        } else if self.repl.active {
+            "repl › "
+        } else {
+            "› "
+        };
+        let prompt_line = if self.repl.paste_active {
+            format!("{prompt_prefix}{raw}")
+        } else {
+            format!("{prompt_prefix}{trimmed}")
+        };
 
         // When interactive Hirsel REPL mode is active, route every typed line directly into the REPL!
         if self.repl.active {
-            let val = self.eval_repl_line(trimmed).await;
+            let input_for_repl = if self.repl.paste_active { raw } else { trimmed };
+            let val = self.eval_repl_line(input_for_repl).await;
             let ok = val["ok"].as_bool().unwrap_or(false);
             let table = shell::format_repl_value(&val, target_cols);
             let gui_text = shell::format_repl_value(&val, self.shell_state.current_cols);
@@ -2810,6 +2901,7 @@ impl HirselShell {
                 table,
                 defs_count: self.shell_state.defs.len(),
                 repl_active: self.shell_state.repl_active,
+                paste_active: self.shell_state.paste_active,
             };
         }
 
@@ -3190,7 +3282,11 @@ impl HirselShell {
                 Some(code) => {
                     let v = self.eval_repl_line(&code).await;
                     ok = v["ok"].as_bool().unwrap_or(false);
-                    v
+                    if v.get("paste_started").and_then(|x| x.as_bool()) == Some(true) {
+                        serde_json::Value::String(shell::format_repl_value(&v, target_cols))
+                    } else {
+                        v
+                    }
                 }
             },
             ShellBuiltin::Units => serde_json::Value::Array(self.repl.summary_rows()),
@@ -3453,6 +3549,7 @@ impl HirselShell {
             table,
             defs_count: self.shell_state.defs.len(),
             repl_active: self.shell_state.repl_active,
+            paste_active: self.shell_state.paste_active,
         }
     }
 

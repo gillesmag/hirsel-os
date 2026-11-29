@@ -37,6 +37,7 @@ pub struct ShellExecResponse {
     pub table: String,
     pub defs_count: usize,
     pub repl_active: bool,
+    pub paste_active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +112,7 @@ pub struct ShellState {
     pub last_table: String,
     pub last_ok: bool,
     pub repl_active: bool,
+    pub paste_active: bool,
     pub units_count: usize,
 }
 
@@ -140,6 +142,7 @@ impl ShellState {
             last_table: String::new(),
             last_ok: true,
             repl_active: false,
+            paste_active: false,
             units_count: 0,
         };
         st.push_output("hirsel-sh 0.1 · structured OS shell (type `help`, `repl`, `units`, `ps`, `acp`)");
@@ -479,6 +482,14 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             raw: trimmed.to_string(),
             expanded: trimmed.to_string(),
             builtin: ShellBuiltin::Unit { sub: "compile".to_string(), name, rest: code },
+            pipeline: Vec::new(),
+        };
+    }
+    if trimmed == ":paste" || trimmed.starts_with(":paste ") {
+        return ParsedShellLine {
+            raw: trimmed.to_string(),
+            expanded: trimmed.to_string(),
+            builtin: ShellBuiltin::Repl { line: Some(trimmed.to_string()) },
             pipeline: Vec::new(),
         };
     }
@@ -853,6 +864,21 @@ pub fn format_repl_value(val: &Value, cols: usize) -> String {
         return format_table_width(val, false, cols);
     }
 
+    // `:paste` buffered line -> stay silent while collecting pasted lines
+    if val.get("paste_buffered").and_then(|v| v.as_bool()) == Some(true) {
+        return String::new();
+    }
+    if val.get("paste_started").and_then(|v| v.as_bool()) == Some(true) {
+        return match val.get("target_unit").and_then(|v| v.as_str()) {
+            Some(u) => format!(
+                "Paste mode (target unit `{u}`) — paste Hirsel code, then type `:end` (or Ctrl-D) to compile, `:cancel` (or Ctrl-C) to abort."
+            ),
+            None => "Paste mode — paste Hirsel code, then type `:end` (or Ctrl-D) to run, `:cancel` (or Ctrl-C) to abort.".to_string(),
+        };
+    }
+    if val.get("paste_cancelled").and_then(|v| v.as_bool()) == Some(true) {
+        return "paste cancelled".to_string();
+    }
     // `:help` -> full command table
     if let Some(cmds) = val.get("commands") {
         return format_table_width(cmds, false, cols);

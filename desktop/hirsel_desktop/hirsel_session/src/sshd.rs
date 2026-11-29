@@ -1128,6 +1128,8 @@ struct LineEditor {
     esc_state: EscState,
     pty: bool,
     repl_active: bool,
+    paste_active: bool,
+    last_was_cr: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1155,6 +1157,8 @@ impl LineEditor {
             esc_state: EscState::Normal,
             pty,
             repl_active: false,
+            paste_active: false,
+            last_was_cr: false,
         }
     }
 
@@ -1162,7 +1166,9 @@ impl LineEditor {
         if !self.pty {
             return "";
         }
-        if self.repl_active {
+        if self.paste_active {
+            "\x1b[1;33mpaste │ \x1b[0m"
+        } else if self.repl_active {
             "\x1b[1;36mhirsel-repl › \x1b[0m"
         } else {
             "\x1b[1;32mhirsel-sh › \x1b[0m"
@@ -1255,25 +1261,38 @@ impl LineEditor {
             }
 
             match ch {
-                '\x1b' => self.esc_state = EscState::Esc,
+                '\x1b' => {
+                    self.last_was_cr = false;
+                    self.esc_state = EscState::Esc;
+                }
                 '\r' | '\n' => {
+                    if ch == '\n' && self.last_was_cr {
+                        self.last_was_cr = false;
+                        continue;
+                    }
+                    self.last_was_cr = ch == '\r';
                     if self.pty {
                         out.extend_from_slice(b"\r\n");
                     }
                     let line: String = self.buf.drain(..).collect();
                     self.cursor = 0;
                     self.hist_idx = None;
-                    let trimmed = line.trim().to_string();
-                    if !trimmed.is_empty() && self.history.last() != Some(&trimmed) {
-                        self.history.push(trimmed.clone());
-                        if self.history.len() > 200 {
-                            self.history.remove(0);
+                    if self.paste_active {
+                        actions.push(LineAction::Submit(line));
+                    } else {
+                        let trimmed = line.trim().to_string();
+                        if !trimmed.is_empty() && self.history.last() != Some(&trimmed) {
+                            self.history.push(trimmed.clone());
+                            if self.history.len() > 200 {
+                                self.history.remove(0);
+                            }
                         }
+                        actions.push(LineAction::Submit(trimmed));
                     }
-                    actions.push(LineAction::Submit(trimmed));
                 }
                 '\x03' => {
-                    // Ctrl-C: cancel line (or exit REPL if active & empty)
+                    self.last_was_cr = false;
+                    // Ctrl-C: cancel paste mode, cancel line, or exit REPL if active & empty
                     if self.pty {
                         out.extend_from_slice(b"^C\r\n");
                     }
@@ -1281,15 +1300,28 @@ impl LineEditor {
                     self.buf.clear();
                     self.cursor = 0;
                     self.hist_idx = None;
-                    if was_empty && self.repl_active {
+                    if self.paste_active {
+                        actions.push(LineAction::Submit(":cancel".to_string()));
+                    } else if was_empty && self.repl_active {
                         actions.push(LineAction::Submit(":exit".to_string()));
                     } else {
                         self.render_line(out);
                     }
                 }
                 '\x04' => {
-                    // Ctrl-D: exit REPL or disconnect on empty line
-                    if self.buf.is_empty() {
+                    self.last_was_cr = false;
+                    // Ctrl-D: finish `:paste`, exit REPL, or disconnect on empty line
+                    if self.paste_active {
+                        if !self.buf.is_empty() {
+                            let line: String = self.buf.drain(..).collect();
+                            self.cursor = 0;
+                            actions.push(LineAction::Submit(line));
+                        }
+                        if self.pty {
+                            out.extend_from_slice(b"\r\n");
+                        }
+                        actions.push(LineAction::Submit(":end".to_string()));
+                    } else if self.buf.is_empty() {
                         if self.repl_active {
                             if self.pty {
                                 out.extend_from_slice(b"\r\n");
@@ -1348,9 +1380,19 @@ impl LineEditor {
                     actions.push(LineAction::ClearScreen);
                 }
                 '\t' => {
-                    actions.push(LineAction::TabComplete);
+                    self.last_was_cr = false;
+                    if self.paste_active {
+                        for _ in 0..4 {
+                            self.buf.insert(self.cursor, ' ');
+                            self.cursor += 1;
+                        }
+                        self.render_line(out);
+                    } else {
+                        actions.push(LineAction::TabComplete);
+                    }
                 }
                 c if !c.is_control() => {
+                    self.last_was_cr = false;
                     self.buf.insert(self.cursor, c);
                     self.cursor += 1;
                     self.render_line(out);
@@ -1735,7 +1777,7 @@ async fn handle_ssh_conn(
                             }
                         }
                         LineAction::Submit(cmd) => {
-                            if cmd.is_empty() {
+                            if cmd.is_empty() && !editor.paste_active {
                                 if pty_enabled {
                                     conn.send_channel_data(
                                         pch,
@@ -1747,6 +1789,7 @@ async fn handle_ssh_conn(
                                 continue;
                             }
                             if !editor.repl_active
+                                && !editor.paste_active
                                 && matches!(cmd.as_str(), "exit" | "logout" | "quit")
                             {
                                 if pty_enabled {
@@ -1756,7 +1799,7 @@ async fn handle_ssh_conn(
                                 conn.send_exit_and_close(pch, 0).await?;
                                 return Ok(());
                             }
-                            if !editor.repl_active && cmd == "clear" && pty_enabled {
+                            if !editor.repl_active && !editor.paste_active && cmd == "clear" && pty_enabled {
                                 let _ = exec_via_shell(&mut tx, "clear", Some(pty_cols)).await;
                                 let out = format!("\x1b[2J\x1b[H{}", editor.prompt_str());
                                 conn.send_channel_data(pch, remote_max_pkt, out.as_bytes())
@@ -1766,6 +1809,7 @@ async fn handle_ssh_conn(
 
                             let res = exec_via_shell(&mut tx, &cmd, Some(pty_cols)).await?;
                             editor.repl_active = res.repl_active;
+                            editor.paste_active = res.paste_active;
                             let mut out = String::new();
                             if !res.table.is_empty() {
                                 if pty_enabled && !res.ok {

@@ -27,6 +27,9 @@ pub struct UnitRecord {
 #[derive(Clone, Debug, Default)]
 pub struct HirselReplState {
     pub active: bool,
+    pub paste_active: bool,
+    pub paste_target_unit: Option<String>,
+    pub paste_buf: Vec<String>,
     pub decls: Vec<String>,
     pub stmts: Vec<String>,
     pub history: Vec<String>,
@@ -63,6 +66,9 @@ impl HirselReplState {
         }
         Self {
             active: false,
+            paste_active: false,
+            paste_target_unit: None,
+            paste_buf: Vec::new(),
             decls: Vec::new(),
             stmts: Vec::new(),
             history: Vec::new(),
@@ -193,6 +199,8 @@ impl HirselReplState {
     pub fn state_json(&self) -> Value {
         json!({
             "active": self.active,
+            "paste_active": self.paste_active,
+            "paste_lines": self.paste_buf.len(),
             "decls_count": self.decls.len(),
             "stmts_count": self.stmts.len(),
             "decls": self.decls,

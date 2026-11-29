@@ -757,7 +757,9 @@ pub fn paint_shell_pane(
     c.fill_rect(0, 0, c.width, hdr_h, pal.raised);
     c.fill_rect(0, hdr_h - 1, c.width, 1, pal.line);
 
-    let dot_col = if shell.repl_active {
+    let dot_col = if shell.paste_active {
+        pal.ochre
+    } else if shell.repl_active {
         pal.cobalt
     } else if focused {
         pal.sap
@@ -771,13 +773,21 @@ pub fn paint_shell_pane(
         0,
         hdr_h,
         180,
-        if shell.repl_active { "Hirsel REPL" } else { "System Shell" },
+        if shell.paste_active {
+            "Hirsel Paste"
+        } else if shell.repl_active {
+            "Hirsel REPL"
+        } else {
+            "System Shell"
+        },
         pal.ink,
     );
 
     let vm_tag = if vm_ready { "vm-dev ready" } else { std::env::consts::ARCH };
-    let meta = if shell.repl_active {
-        format!("hirsel-repl · {} units · :unit <name> · :exit", shell.units_count)
+    let meta = if shell.paste_active {
+        "PASTE MODE · :end to run · :cancel to abort".to_string()
+    } else if shell.repl_active {
+        format!("hirsel-repl · {} units · :paste · :unit <name> · :exit", shell.units_count)
     } else if shell.units_count > 0 {
         format!("hirsel-sh · {} defs · {} units · {vm_tag}", shell.defs.len(), shell.units_count)
     } else {
@@ -836,8 +846,20 @@ pub fn paint_shell_pane(
         1.0,
         if focused { pal.sap } else { pal.line },
     );
-    let prompt_label = if shell.repl_active { "hirsel-repl ›" } else { "hirsel-sh ›" };
-    let prompt_col = if shell.repl_active { pal.cobalt } else { pal.sap };
+    let prompt_label = if shell.paste_active {
+        "paste │"
+    } else if shell.repl_active {
+        "hirsel-repl ›"
+    } else {
+        "hirsel-sh ›"
+    };
+    let prompt_col = if shell.paste_active {
+        pal.ochre
+    } else if shell.repl_active {
+        pal.cobalt
+    } else {
+        pal.sap
+    };
     let x_after = c.draw_text_cy(&FONT_MONO, 20, py, 28, 128, prompt_label, prompt_col);
     let cursor = if focused { "_" } else { "" };
     let line = format!(" {}{cursor}", shell.input);
