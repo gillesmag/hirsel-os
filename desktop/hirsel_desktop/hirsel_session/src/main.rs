@@ -16,6 +16,7 @@ mod painter;
 mod repl;
 mod script;
 mod shell;
+mod sshd;
 mod ui_fonts;
 mod vm_client;
 mod vt100;
@@ -351,6 +352,16 @@ enum ShellMsg {
         name: String,
         reply: oneshot::Sender<serde_json::Value>,
     },
+    SshStatus {
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    SshAddKey {
+        key: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    AuditEvent {
+        entry: String,
+    },
     SetFigmentsUiTree {
         tree: serde_json::Value,
     },
@@ -466,6 +477,7 @@ struct HirselShell {
     client_diag: serde_json::Value,
     present_credits: u32,
     scene_dirty: bool,
+    ssh_state: Arc<Mutex<sshd::SshServerState>>,
     diag: Arc<Mutex<Vec<String>>>,
     tx: UnboundedSender<ShellMsg>,
 }
@@ -585,6 +597,7 @@ impl HirselShell {
         egress: fegress::GatewayProxy,
         acp_bus: facp::BusProxy,
         acp_broker: facp::TokenBrokerProxy,
+        ssh_state: Arc<Mutex<sshd::SshServerState>>,
     ) -> Result<Self> {
         // 1. Spawn pure-Hirsel hirsel-wm + hirsel-board + hirsel-agent first (all zero-ambient Zircon Jobs!)
         let mut wm = WmClient::spawn().await.context("spawn pure-Hirsel hirsel-wm")?;
@@ -1023,6 +1036,7 @@ impl HirselShell {
             client_diag: serde_json::json!(null),
             present_credits: 0,
             scene_dirty: true,
+            ssh_state,
             diag,
             tx,
         };
@@ -2768,6 +2782,7 @@ impl HirselShell {
                 value: val,
                 table,
                 defs_count: self.shell_state.defs.len(),
+                repl_active: self.shell_state.repl_active,
             };
         }
 
@@ -3190,6 +3205,125 @@ impl HirselShell {
                     serde_json::json!({ "error": "usage: unit list|compile <name> [code]|run <name> [args...]|show <name>|rm <name>" })
                 }
             },
+            ShellBuiltin::Ssh { sub, rest } => match sub.as_str() {
+                "status" | "info" => self
+                    .ssh_state
+                    .lock()
+                    .map(|s| s.status_json())
+                    .unwrap_or_else(|_| serde_json::json!({ "error": "ssh state lock" })),
+                "keys" => self
+                    .ssh_state
+                    .lock()
+                    .map(|s| s.keys_json())
+                    .unwrap_or_else(|_| serde_json::json!([])),
+                "key_add" => {
+                    let res = self
+                        .ssh_state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("ssh state lock"))
+                        .and_then(|mut s| s.add_authorized_key(&rest));
+                    match res {
+                        Ok(k) => {
+                            self.audit_log.push(format!("ssh KEY ADD {} {}", k.fingerprint, k.comment));
+                            self.persist_state();
+                            serde_json::json!({
+                                "added": true,
+                                "type": k.key_type,
+                                "fingerprint": k.fingerprint,
+                                "comment": k.comment,
+                            })
+                        }
+                        Err(e) => {
+                            ok = false;
+                            serde_json::json!({ "error": format!("{e:#}") })
+                        }
+                    }
+                }
+                "key" => {
+                    let mut sp = rest.split_whitespace();
+                    let act = sp.next().unwrap_or("ls");
+                    match act {
+                        "ls" | "list" => self
+                            .ssh_state
+                            .lock()
+                            .map(|s| s.keys_json())
+                            .unwrap_or_else(|_| serde_json::json!([])),
+                        "rm" | "del" => {
+                            let idx = sp.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                            let res = self
+                                .ssh_state
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("ssh state lock"))
+                                .and_then(|mut s| s.remove_authorized_key(idx));
+                            match res {
+                                Ok(fp) => {
+                                    self.audit_log.push(format!("ssh KEY RM {fp}"));
+                                    self.persist_state();
+                                    serde_json::json!({ "removed": fp })
+                                }
+                                Err(e) => {
+                                    ok = false;
+                                    serde_json::json!({ "error": format!("{e:#}") })
+                                }
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            serde_json::json!({ "error": "usage: ssh key ls | ssh key add <ssh-ed25519 ...> | ssh key rm <idx>" })
+                        }
+                    }
+                }
+                "passwd" => {
+                    let res = self
+                        .ssh_state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("ssh state lock"))
+                        .and_then(|mut s| s.set_password(&rest));
+                    match res {
+                        Ok(()) => {
+                            self.audit_log.push("ssh PASSWD updated".to_string());
+                            self.persist_state();
+                            serde_json::json!({ "password_updated": true })
+                        }
+                        Err(e) => {
+                            ok = false;
+                            serde_json::json!({ "error": format!("{e:#}") })
+                        }
+                    }
+                }
+                "password" => {
+                    let enable = match rest.trim() {
+                        "on" | "true" | "1" | "enable" => Some(true),
+                        "off" | "false" | "0" | "disable" => Some(false),
+                        _ => None,
+                    };
+                    if let Some(en) = enable {
+                        let res = self
+                            .ssh_state
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("ssh state lock"))
+                            .and_then(|mut s| s.set_password_auth(en));
+                        match res {
+                            Ok(()) => {
+                                self.audit_log.push(format!("ssh PASSWORD_AUTH={en}"));
+                                self.persist_state();
+                                serde_json::json!({ "password_auth": en })
+                            }
+                            Err(e) => {
+                                ok = false;
+                                serde_json::json!({ "error": format!("{e:#}") })
+                            }
+                        }
+                    } else {
+                        ok = false;
+                        serde_json::json!({ "error": "usage: ssh password on|off" })
+                    }
+                }
+                _ => {
+                    ok = false;
+                    serde_json::json!({ "error": "usage: ssh [status | key ls | key add <pubkey> | key rm <idx> | passwd <new> | password on|off]" })
+                }
+            },
             ShellBuiltin::Echo { text } => serde_json::Value::String(text),
             ShellBuiltin::Unknown { name, args } => {
                 // 1. First check dynamically compiled runnable Hirsel Units (0ms compile execution + pipeable JSON output!)
@@ -3198,6 +3332,14 @@ impl HirselShell {
                     ok = res["ok"].as_bool().unwrap_or(false);
                     if ok && !res["json_out"].is_null() {
                         res["json_out"].clone()
+                    } else if ok && parsed.pipeline.is_empty() {
+                        if let Some(logs) = res["logs"].as_array().filter(|a| !a.is_empty()) {
+                            let lines: Vec<&str> =
+                                logs.iter().filter_map(|v| v.as_str()).collect();
+                            serde_json::Value::String(lines.join("\n"))
+                        } else {
+                            res
+                        }
                     } else {
                         res
                     }
@@ -3285,6 +3427,7 @@ impl HirselShell {
             value: final_val,
             table,
             defs_count: self.shell_state.defs.len(),
+            repl_active: self.shell_state.repl_active,
         }
     }
 
@@ -4188,6 +4331,38 @@ impl HirselShell {
                 let res = self.drop_hirsel_unit(&name).await;
                 let _ = reply.send(res);
             }
+            ShellMsg::SshStatus { reply } => {
+                let v = self
+                    .ssh_state
+                    .lock()
+                    .map(|s| serde_json::json!({ "status": s.status_json(), "keys": s.keys_json() }))
+                    .unwrap_or_else(|_| serde_json::json!({ "error": "ssh state lock" }));
+                let _ = reply.send(v);
+            }
+            ShellMsg::SshAddKey { key, reply } => {
+                let res = self
+                    .ssh_state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("ssh state lock"))
+                    .and_then(|mut s| s.add_authorized_key(&key));
+                let v = match res {
+                    Ok(k) => {
+                        self.audit_log.push(format!("ssh KEY ADD {} {}", k.fingerprint, k.comment));
+                        self.persist_state();
+                        serde_json::json!({ "ok": true, "fingerprint": k.fingerprint, "comment": k.comment })
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+                };
+                let _ = reply.send(v);
+            }
+            ShellMsg::AuditEvent { entry } => {
+                self.audit_log.push(entry);
+                if self.audit_log.len() > 256 {
+                    let excess = self.audit_log.len() - 256;
+                    self.audit_log.drain(0..excess);
+                }
+                self.persist_state();
+            }
             ShellMsg::SetFigmentsUiTree { tree } => {
                 self.figments_ui_tree = tree;
             }
@@ -4735,6 +4910,29 @@ async fn handle_http_conn(
             match orx.await {
                 Ok(v) => ("200 OK", "application/json", v.to_string()),
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"units"}"#.into()),
+            }
+        }
+        ("GET", "/_hirsel/ssh") => {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::SshStatus { reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"ssh"}"#.into()),
+            }
+        }
+        ("POST", "/_hirsel/ssh/keys") => {
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let key = parsed
+                .as_ref()
+                .and_then(|v| v["key"].as_str())
+                .unwrap_or(body)
+                .trim()
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::SshAddKey { key, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
             }
         }
         ("POST", p) if p.starts_with("/_hirsel/units/") && p.ends_with("/compile") => {
@@ -5460,7 +5658,10 @@ async fn main() -> Result<()> {
         diag.clone(),
     );
 
-    let mut shell = match HirselShell::new(tx, diag.clone(), egress, acp_bus, acp_broker).await {
+    let ssh_state = Arc::new(Mutex::new(sshd::SshServerState::load_or_init(2222)));
+    sshd::spawn_ssh_server(ssh_state.clone(), tx.clone());
+
+    let mut shell = match HirselShell::new(tx, diag.clone(), egress, acp_bus, acp_broker, ssh_state).await {
         Ok(s) => {
             if let Ok(mut g) = diag.lock() {
                 g.push("HirselShell initialized OK".to_string());

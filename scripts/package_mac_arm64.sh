@@ -109,6 +109,7 @@ else
 fi
 
 echo "=== Booting Hirsel-OS Desktop (ARM64, ${XRES}x${YRES}) ==="
+echo "  SSH Login   : ssh -p 2222 hirsel@127.0.0.1  (password: hirsel, or add ~/.ssh/id_ed25519.pub)"
 echo "  Control API : http://127.0.0.1:7780/_hirsel/state"
 echo "  Figments UI : http://127.0.0.1:7711/"
 echo "  UI Scale    : Top-right Settings -> Rooms -> UI Scale (100% - 200%)"
@@ -123,7 +124,7 @@ exec qemu-system-aarch64 \
   -drive "file=${DISK},format=raw,if=none,id=vdisk,cache=writeback" \
   -object iothread,id=iothread0 \
   -device virtio-blk-pci,drive=vdisk,iothread=iothread0 \
-  -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711,hostfwd=tcp:127.0.0.1:7712-:7712" \
+  -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711,hostfwd=tcp:127.0.0.1:7712-:7712,hostfwd=tcp:127.0.0.1:2222-:2222" \
   -device "virtio-net-pci,vectors=8,romfile=,netdev=net0,mac=52:54:00:63:5e:7a,addr=0x4" \
   -device "virtio-gpu-pci,xres=${XRES},yres=${YRES}" \
   -device virtio-keyboard-pci \

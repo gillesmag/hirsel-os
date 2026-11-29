@@ -141,7 +141,10 @@ impl HirselReplState {
         meta: Option<&Value>,
     ) -> UnitRecord {
         let _ = std::fs::create_dir_all(UNITS_DIR);
-        let _ = std::fs::write(Self::unit_path(name), &source);
+        if let Ok(mut f) = std::fs::File::create(Self::unit_path(name)) {
+            use std::io::Write as _;
+            let _ = f.write_all(source.as_bytes()).and_then(|_| f.sync_all());
+        }
         let prev = self.units.get(name);
         let rev = meta
             .and_then(|m| m["rev"].as_u64())

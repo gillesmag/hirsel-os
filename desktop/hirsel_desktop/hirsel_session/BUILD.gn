@@ -183,6 +183,7 @@ rustc_binary("hirsel_shell_bin") {
     "src/repl.rs",
     "src/script.rs",
     "src/shell.rs",
+    "src/sshd.rs",
     "src/ui_fonts.rs",
     "src/vm_client.rs",
     "src/vt100.rs",
@@ -213,8 +214,10 @@ rustc_binary("hirsel_shell_bin") {
     "//src/lib/fuchsia-fs",
     "//src/lib/fuchsia-runtime",
     "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:base64",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
+    "//third_party/rust_crates:ring",
     "//third_party/rust_crates:serde",
     "//third_party/rust_crates:serde_json",
   ]

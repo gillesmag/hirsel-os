@@ -36,6 +36,7 @@ pub struct ShellExecResponse {
     pub value: Value,
     pub table: String,
     pub defs_count: usize,
+    pub repl_active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +75,7 @@ pub enum ShellBuiltin {
     Repl { line: Option<String> },
     Units,
     Unit { sub: String, name: String, rest: String },
+    Ssh { sub: String, rest: String },
     Echo { text: String },
     Unknown { name: String, args: Vec<String> },
 }
@@ -395,6 +397,15 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             pipeline: Vec::new(),
         };
     }
+    if let Some(rest) = trimmed.strip_prefix("ssh key add ").or_else(|| trimmed.strip_prefix("ssh passwd ")) {
+        let sub = if trimmed.starts_with("ssh key add ") { "key_add" } else { "passwd" };
+        return ParsedShellLine {
+            raw: trimmed.to_string(),
+            expanded: trimmed.to_string(),
+            builtin: ShellBuiltin::Ssh { sub: sub.to_string(), rest: rest.trim().to_string() },
+            pipeline: Vec::new(),
+        };
+    }
 
     let expanded = expand_defs(trimmed, defs);
     let stages = split_pipeline(&expanded);
@@ -498,6 +509,11 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             let rest = if toks.len() > 3 { toks[3..].join(" ") } else { String::new() };
             ShellBuiltin::Unit { sub, name, rest }
         }
+        "ssh" => {
+            let sub = toks.get(1).cloned().unwrap_or_else(|| "status".to_string());
+            let rest = if toks.len() > 2 { toks[2..].join(" ") } else { String::new() };
+            ShellBuiltin::Ssh { sub, rest }
+        }
         "echo" => ShellBuiltin::Echo {
             text: if toks.len() > 1 { toks[1..].join(" ") } else { String::new() },
         },
@@ -527,7 +543,17 @@ fn val_as_str(v: &Value) -> String {
     match v {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else if let Some(f) = n.as_f64() {
+                format!("{f:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                n.to_string()
+            }
+        }
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
@@ -801,6 +827,8 @@ pub fn help_value() -> Value {
         {"cmd": "fs ls|cat|write|rm <path>", "desc": "Inspect or edit Fxfs /data files"},
         {"cmd": "tree | apps | board", "desc": "Inspect live OS visual tree, live apps, Figments board"},
         {"cmd": "hirsel <code> | eval <code>", "desc": "Compile & run real Hirsel against typed os@1 library"},
+        {"cmd": "repl | units | unit <sub...>", "desc": "Interactive Hirsel REPL & 0ms runnable shell units"},
+        {"cmd": "ssh [status|key|passwd]", "desc": "Native SSH-2.0 server (:2222) & Ed25519 authorized_keys"},
         {"cmd": "source <app> | run <app> | rollback <app>", "desc": "Inspect, execute, or roll back live Hirsel app code"},
         {"cmd": "def <name> = <pipeline>", "desc": "Define persistent custom shell command (/data/shell.json)"},
         {"cmd": "undef <name> | defs", "desc": "Remove or list custom commands"},

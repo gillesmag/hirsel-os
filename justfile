@@ -1333,7 +1333,7 @@ boot-desktop vnc=":0":
       -drive "file=${DISK},format=raw,if=none,id=vdisk,cache=writeback"
       -object iothread,id=iothread0
       -device virtio-blk-pci,drive=vdisk,iothread=iothread0
-      -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711"
+      -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711,hostfwd=tcp:127.0.0.1:2222-:2222"
       -device "virtio-net-pci,vectors=8,romfile=,netdev=net0,mac=52:54:00:63:5e:7a,addr=0x4"
       -device virtio-gpu-pci,xres=1280,yres=800
       -device virtio-keyboard-pci
@@ -1377,7 +1377,7 @@ boot-desktop-gl:
       -drive "file=${DISK},format=raw,if=none,id=vdisk,cache=writeback"
       -object iothread,id=iothread0
       -device virtio-blk-pci,drive=vdisk,iothread=iothread0
-      -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711"
+      -netdev "type=user,id=net0,restrict=off,hostfwd=tcp:127.0.0.1:7780-:7780,hostfwd=tcp:127.0.0.1:7711-:7711,hostfwd=tcp:127.0.0.1:2222-:2222"
       -device "virtio-net-pci,vectors=8,romfile=,netdev=net0,mac=52:54:00:63:5e:7a,addr=0x4"
       -device virtio-gpu-pci,xres=1280,yres=800
       -device virtio-keyboard-pci
