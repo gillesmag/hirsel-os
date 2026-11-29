@@ -125,7 +125,7 @@ index 7cbce078841..3288d00272f 100644
  
    return ZX_OK;
 diff --git a/src/devices/usb/drivers/xhci/xhci-event-ring.cc b/src/devices/usb/drivers/xhci/xhci-event-ring.cc
-index 06e98ac58de..bdd1ab6fe64 100644
+index 06e98ac58de..cfdd312f1f5 100644
 --- a/src/devices/usb/drivers/xhci/xhci-event-ring.cc
 +++ b/src/devices/usb/drivers/xhci/xhci-event-ring.cc
 @@ -722,7 +722,6 @@ zx_paddr_t EventRing::UpdateErdpReg(zx_paddr_t last_phys, size_t processed_trb_c
@@ -136,7 +136,7 @@ index 06e98ac58de..bdd1ab6fe64 100644
    bool avoid_yield = false;
    zx_paddr_t last_phys = 0;
    uint64_t processed_trbs{0};
-@@ -741,15 +740,15 @@ zx_status_t EventRing::HandleIRQ() {
+@@ -741,15 +740,19 @@ zx_status_t EventRing::HandleIRQ() {
      }
    });
  
@@ -156,11 +156,20 @@ index 06e98ac58de..bdd1ab6fe64 100644
 +  // (e.g. AddressDevice immediately after EnableSlot) whose completions arrive at erdp_virt_
 +  // before ERDP is written.
    do {
++    if (interrupter_ == 0) {
++      // Clear USBSTS.EINT (RW1C) per xHCI 1.2 Section 4.17.5 before clearing IMAN.IP.
++      USBSTS::Get(cap_length_).FromValue(0).set_EINT(1).WriteTo(mmio_);
++    }
 +    iman_reg_.set_IP(1).set_IE(1).WriteTo(mmio_);
      avoid_yield = false;
      size_t batch_trbs{0};
  
-@@ -810,9 +809,9 @@ zx_status_t EventRing::HandleIRQ() {
+@@ -807,17 +810,50 @@ zx_status_t EventRing::HandleIRQ() {
+     }
+ 
+     last_phys = UpdateErdpReg(last_phys, batch_trbs, /*clear_ehb=*/true);
++    // Flush posted PCIe MMIO write to ERDP before re-checking the Event Ring.
++    (void)mmio_->Read32(iman_reg_.reg_addr());
      if (!hci_->HasCoherentState()) {
        // Check for stale value in cache
        InvalidatePageCache(erdp_virt_, ZX_CACHE_FLUSH_INVALIDATE | ZX_CACHE_FLUSH_DATA);
@@ -173,6 +182,109 @@ index 06e98ac58de..bdd1ab6fe64 100644
      }
    } while (avoid_yield);
    return ZX_OK;
+ }
+ 
++void EventRing::PollWatchdogTick(uint32_t tick_count) {
++  if (!hci_->Running()) {
++    return;
++  }
++  if (!hci_->HasCoherentState()) {
++    InvalidatePageCache(erdp_virt_, ZX_CACHE_FLUSH_INVALIDATE | ZX_CACHE_FLUSH_DATA);
++  }
++  if (CurrentErdp().has_value()) {
++    fdf::warn("xhci: interrupter {} watchdog recovered pending event ring TRB", interrupter_);
++    HandleIRQ();
++    return;
++  }
++  if (interrupter_ == 0 && (tick_count % 40) == 0) {
++    auto sts = USBSTS::Get(cap_length_).ReadFrom(mmio_);
++    if (sts.HCHalted() || sts.HSE()) {
++      fdf::error("xhci: controller error USBSTS=0x{:x} HCHalted={} HSE={} EINT={}",
++                 sts.reg_value(), sts.HCHalted(), sts.HSE(), sts.EINT());
++      return;
++    }
++    uint32_t iman_val = mmio_->Read32(iman_reg_.reg_addr());
++    uint32_t erdp_lo = mmio_->Read32(erdp_reg_.reg_addr());
++    // Bit 0 of IMAN is IP; Bit 3 of ERDP is EHB. If either is stuck set with no active IRQ,
++    // clear them so Panther Point xHCI can deliver subsequent MSIs.
++    if ((iman_val & 1u) != 0 || (erdp_lo & (1u << 3)) != 0 || sts.EINT()) {
++      fdf::warn("xhci: watchdog clearing stuck IRQ state (USBSTS=0x{:x} IMAN=0x{:x} ERDP_LO=0x{:x})",
++                sts.reg_value(), iman_val, erdp_lo);
++      HandleIRQ();
++    }
++  }
++}
++
+ void EventRing::HandlePortStatusChangeInterrupt() {
+   // Section 4.3 -- USB device intialization
+   // Section 6.4.2.3 (Port Status change TRB)
+diff --git a/src/devices/usb/drivers/xhci/xhci-event-ring.h b/src/devices/usb/drivers/xhci/xhci-event-ring.h
+index 4b3b9c094eb..613542e0658 100644
+--- a/src/devices/usb/drivers/xhci/xhci-event-ring.h
++++ b/src/devices/usb/drivers/xhci/xhci-event-ring.h
+@@ -106,6 +106,7 @@ class EventRing {
+   zx_paddr_t erdp_phys() { return erdp_phys_; }
+   TRB* erdp_virt() { return erdp_virt_; }
+   zx_status_t HandleIRQ();
++  void PollWatchdogTick(uint32_t tick_count);
+   zx_status_t Ring0Bringup();
+ 
+   void ScheduleTask(TRBPromise promise) { ScheduleTask(promise.discard_value()); }
+diff --git a/src/devices/usb/drivers/xhci/xhci-interrupter.cc b/src/devices/usb/drivers/xhci/xhci-interrupter.cc
+index 220ea9d7890..e2888184b20 100644
+--- a/src/devices/usb/drivers/xhci/xhci-interrupter.cc
++++ b/src/devices/usb/drivers/xhci/xhci-interrupter.cc
+@@ -230,7 +230,20 @@ zx_status_t Interrupter::StartIrqThread() {
+   // synchronized async_dispatcher, the IRQ handler cannot fire until this function returns.
+   wake_lease_.emplace(async_dispatcher, "xhci-wake", hci_->ConnectActivityGovernor(),
+                       &wake_events_);
++  watchdog_dispatcher_ = async_dispatcher;
++  watchdog_ticks_ = 0;
++  watchdog_task_.PostDelayed(async_dispatcher, zx::msec(50));
+   return ZX_OK;
+ }
+ 
++void Interrupter::OnWatchdogTick() {
++  if (!active_ || watchdog_dispatcher_ == nullptr) {
++    return;
++  }
++  event_ring_.PollWatchdogTick(++watchdog_ticks_);
++  if (active_) {
++    watchdog_task_.PostDelayed(watchdog_dispatcher_, zx::msec(50));
++  }
++}
++
+ }  // namespace usb_xhci
+diff --git a/src/devices/usb/drivers/xhci/xhci-interrupter.h b/src/devices/usb/drivers/xhci/xhci-interrupter.h
+index c154ab2ee87..ee7c0ba2bc9 100644
+--- a/src/devices/usb/drivers/xhci/xhci-interrupter.h
++++ b/src/devices/usb/drivers/xhci/xhci-interrupter.h
+@@ -76,6 +76,7 @@ class Interrupter {
+           running.dispatcher.async_dispatcher(),
+           [this, cancel_state,
+            signal = fit::defer([cancel_state] { cancel_state->done.Signal(); })] {
++            watchdog_task_.Cancel();
+             cancel_state->status.store(irq_handler_.Cancel(), std::memory_order_release);
+             wake_lease_.reset();
+           });
+@@ -132,6 +133,7 @@ class Interrupter {
+   };
+ 
+   zx_status_t StartIrqThread();
++  void OnWatchdogTick();
+ 
+   fbl::Mutex dispatcher_lock_;
+   std::variant<std::monostate, StartingState, RunningState, StoppingState> dispatcher_state_
+@@ -142,6 +144,9 @@ class Interrupter {
+   zx::interrupt irq_;
+   EventRing event_ring_;
+   async::Irq irq_handler_;
++  async::TaskClosureMethod<Interrupter, &Interrupter::OnWatchdogTick> watchdog_task_{this};
++  async_dispatcher_t* watchdog_dispatcher_ = nullptr;
++  uint32_t watchdog_ticks_ = 0;
+ 
+   std::optional<fdf_power::TimeoutWakeLease> wake_lease_;
+ 
 diff --git a/src/devices/usb/lib/usb/usb-request.cc b/src/devices/usb/lib/usb/usb-request.cc
 index 6adb0be768d..cbc33cecffc 100644
 --- a/src/devices/usb/lib/usb/usb-request.cc
@@ -281,7 +393,7 @@ index da2d7a772a1..163bd06590a 100644
      *current_zbi++ = {
          .paddr = efi_desc.PhysicalStart,
 diff --git a/src/firmware/gigaboot/cpp/main.cc b/src/firmware/gigaboot/cpp/main.cc
-index 07cecc79fe2..b5af75ecc38 100644
+index 07cecc79fe2..7d68cc2a431 100644
 --- a/src/firmware/gigaboot/cpp/main.cc
 +++ b/src/firmware/gigaboot/cpp/main.cc
 @@ -119,7 +119,7 @@ bool CheckFastbootKey() {
@@ -289,12 +401,12 @@ index 07cecc79fe2..b5af75ecc38 100644
  // Main routine for gigaboot.
  int gigaboot_main() {
 -  printf("Gigaboot main\n");
-+  printf("Gigaboot main [HIRSEL-UEFI-REV-7]\n");
++  printf("Gigaboot main [HIRSEL-UEFI-REV-8]\n");
  
    auto is_secureboot_on = gigaboot::IsSecureBootOn();
    if (is_secureboot_on.is_error()) {
 diff --git a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
-index e9d4eea2302..90f1088ba9b 100644
+index e9d4eea2302..d8f71f3eae6 100644
 --- a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 +++ b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 @@ -55,7 +55,7 @@ bool WriteToPartition(ZirconBootOps* ops, const char* part, size_t offset, size_
@@ -302,7 +414,7 @@ index e9d4eea2302..90f1088ba9b 100644
    // TODO(https://fxbug.dev/42159148): Implement the same relocation logic in zircon_boot
    // library and use it here to validate.
 -  printf("Booting zircon\n");
-+  printf("Booting zircon [HIRSEL-UEFI-REV-7]\n");
++  printf("Booting zircon [HIRSEL-UEFI-REV-8]\n");
  
    BootZbi::InputZbi input_zbi_view(
        zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi)));
@@ -1150,7 +1262,7 @@ index 9604930445d..1bf89a37bd8 100644
      console_.Write(str);
    }
 diff --git a/zircon/kernel/phys/zbi-runtime/phys-main.cc b/zircon/kernel/phys/zbi-runtime/phys-main.cc
-index 1d536d96c5b..6b83cbcd478 100644
+index 1d536d96c5b..8a6ff9a9e68 100644
 --- a/zircon/kernel/phys/zbi-runtime/phys-main.cc
 +++ b/zircon/kernel/phys/zbi-runtime/phys-main.cc
 @@ -4,9 +4,13 @@
@@ -1180,7 +1292,7 @@ index 1d536d96c5b..6b83cbcd478 100644
 +      memcpy(&fb, wrapped_payload.get().data(), sizeof(fb));
 +      PhysFbConsoleInit(fb.base, fb.width, fb.height, fb.stride, fb.format);
 +      if (PhysFbConsoleActive()) {
-+        printf("=== HIRSEL PHYSBOOT [HIRSEL-UEFI-REV-6] base=%#" PRIx64
++        printf("=== HIRSEL PHYSBOOT [HIRSEL-UEFI-REV-8] base=%#" PRIx64
 +               " %ux%u stride=%u fmt=%u ===\n",
 +               fb.base, fb.width, fb.height, fb.stride, fb.format);
 +      }
