@@ -140,6 +140,7 @@
                 "fuchsia.accessibility.semantics.SemanticsManager",
                 "fuchsia.buildinfo.Provider",
                 "fuchsia.device.NameProvider",
+                "fuchsia.driver.development.Manager",
                 "fuchsia.fonts.Provider",
                 "fuchsia.hwinfo.Product",
                 "fuchsia.intl.PropertyProvider",

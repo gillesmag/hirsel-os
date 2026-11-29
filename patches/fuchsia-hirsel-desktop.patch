@@ -108,10 +108,18 @@ index 3af14dec218..e73f9916793 100644
              },
              {
 diff --git a/src/session/bin/session_manager/meta/session_manager.cml b/src/session/bin/session_manager/meta/session_manager.cml
-index 96d932c4dec..50fa5d9f9d7 100644
+index 96d932c4dec..91d355867f8 100644
 --- a/src/session/bin/session_manager/meta/session_manager.cml
 +++ b/src/session/bin/session_manager/meta/session_manager.cml
-@@ -134,6 +134,7 @@
+@@ -123,6 +123,7 @@
+                 "fuchsia.camera3.DeviceWatcher",
+                 "fuchsia.cobalt.SystemDataUpdater",
+                 "fuchsia.device.NameProvider",
++                "fuchsia.driver.development.Manager",
+                 "fuchsia.feedback.ComponentDataRegister",
+                 "fuchsia.feedback.CrashReportingProductRegister",
+                 "fuchsia.feedback.DataProvider",
+@@ -134,6 +135,7 @@
                  "fuchsia.hwinfo.Board",
                  "fuchsia.hwinfo.Device",
                  "fuchsia.hwinfo.Product",
@@ -120,10 +128,18 @@ index 96d932c4dec..50fa5d9f9d7 100644
                  "fuchsia.kernel.VmexResource",
                  "fuchsia.lightsensor.Sensor",
 diff --git a/src/session/bin/session_manager/meta/session_manager.cml.golden b/src/session/bin/session_manager/meta/session_manager.cml.golden
-index 96d932c4dec..50fa5d9f9d7 100644
+index 96d932c4dec..91d355867f8 100644
 --- a/src/session/bin/session_manager/meta/session_manager.cml.golden
 +++ b/src/session/bin/session_manager/meta/session_manager.cml.golden
-@@ -134,6 +134,7 @@
+@@ -123,6 +123,7 @@
+                 "fuchsia.camera3.DeviceWatcher",
+                 "fuchsia.cobalt.SystemDataUpdater",
+                 "fuchsia.device.NameProvider",
++                "fuchsia.driver.development.Manager",
+                 "fuchsia.feedback.ComponentDataRegister",
+                 "fuchsia.feedback.CrashReportingProductRegister",
+                 "fuchsia.feedback.DataProvider",
+@@ -134,6 +135,7 @@
                  "fuchsia.hwinfo.Board",
                  "fuchsia.hwinfo.Device",
                  "fuchsia.hwinfo.Product",
@@ -131,6 +147,21 @@ index 96d932c4dec..50fa5d9f9d7 100644
                  "fuchsia.kernel.Stats",
                  "fuchsia.kernel.VmexResource",
                  "fuchsia.lightsensor.Sensor",
+diff --git a/src/session/bin/session_manager/meta/session_manager.core_shard.cml b/src/session/bin/session_manager/meta/session_manager.core_shard.cml
+index 88c26797b9a..f3d91a9fac4 100644
+--- a/src/session/bin/session_manager/meta/session_manager.core_shard.cml
++++ b/src/session/bin/session_manager/meta/session_manager.core_shard.cml
+@@ -253,8 +253,10 @@
+         {
+             protocol: [
+                 "fuchsia.device.NameProvider",
++                "fuchsia.driver.development.Manager",
+                 "fuchsia.hardware.power.statecontrol.Admin",
+                 "fuchsia.hardware.power.statecontrol.ShutdownWatcherRegister",
++                "fuchsia.kernel.HypervisorResource",
+                 "fuchsia.kernel.Stats",
+                 "fuchsia.kernel.VmexResource",
+                 "fuchsia.power.button.Monitor",
 diff --git a/src/ui/input/drivers/virtio/cpp/input_mouse.cc b/src/ui/input/drivers/virtio/cpp/input_mouse.cc
 index 98f2a1df578..a5773691cbf 100644
 --- a/src/ui/input/drivers/virtio/cpp/input_mouse.cc

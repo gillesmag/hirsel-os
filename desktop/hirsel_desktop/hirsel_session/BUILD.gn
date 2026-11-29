@@ -183,6 +183,7 @@ rustc_binary("hirsel_shell_bin") {
     "src/board_client.rs",
     "src/eval_client.rs",
     "src/flatland_ui.rs",
+    "src/hw.rs",
     "src/instances.rs",
     "src/js_client.rs",
     "src/main.rs",
@@ -200,6 +201,8 @@ rustc_binary("hirsel_shell_bin") {
   deps = [
     ":fuchsia.hirsel.acp_rust",
     ":fuchsia.hirsel.egress_rust",
+    "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_rust",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust",
     "//sdk/fidl/fuchsia.images2:fuchsia.images2_rust",
     "//sdk/fidl/fuchsia.input:fuchsia.input_rust",
     "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

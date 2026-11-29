@@ -83,6 +83,7 @@ pub enum ShellBuiltin {
     MoveInstance { id: String, target: String },
     CloseInstance { id: String },
     Wm,
+    Devices { mode: String },
     Ssh { sub: String, rest: String },
     Echo { text: String },
     Unknown { name: String, args: Vec<String> },
@@ -661,6 +662,11 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             id: toks.get(1).cloned().unwrap_or_default(),
         },
         "wm" => ShellBuiltin::Wm,
+        "devices" | "devtree" | "hw" => ShellBuiltin::Devices {
+            mode: toks.get(1).cloned().unwrap_or_else(|| "all".to_string()),
+        },
+        "lspci" => ShellBuiltin::Devices { mode: "pci".to_string() },
+        "lsusb" => ShellBuiltin::Devices { mode: "usb".to_string() },
         "ssh" => {
             let sub = toks.get(1).cloned().unwrap_or_else(|| "status".to_string());
             let rest = if toks.len() > 2 { toks[2..].join(" ") } else { String::new() };
@@ -1142,7 +1148,7 @@ pub fn is_shell_builtin_name(name: &str) -> bool {
             | "hirsel" | "eval" | "js" | "agent" | "vm" | "acp" | "ask"
             | "repl" | "hirsel-repl" | "units" | "unit" | "which" | "type"
             | "spawn" | "open" | "instances" | "inst" | "panes" | "send" | "move" | "close"
-            | "wm" | "ssh" | "echo"
+            | "wm" | "devices" | "devtree" | "hw" | "lspci" | "lsusb" | "ssh" | "echo"
     )
 }
 
@@ -1153,6 +1159,7 @@ pub fn help_value() -> Value {
         {"cmd": "wm | source wm | :paste wm", "desc": "Inspect or hot-swap the live Hirsel Window Manager (with invariant guard)"},
         {"cmd": "which <name>", "desc": "Show exact provenance (alias, builtin, or /data/units/<name>.hirsel) & shadowing"},
         {"cmd": "ps | mem | cpu", "desc": "Real Zircon processes, kernel RAM, per-CPU load"},
+        {"cmd": "lspci | lsusb | devices [all|pci|usb|unbound|dump]", "desc": "Inspect live PCI/USB/ACPI device tree, unbound hardware & dump /data/hw-report.json"},
         {"cmd": "fs ls|cat|write|rm <path>", "desc": "Inspect or edit Fxfs /data files"},
         {"cmd": "tree | apps | board", "desc": "Inspect live OS visual tree, live apps, Figments board"},
         {"cmd": "hirsel <code> | eval <code>", "desc": "Compile & run real Hirsel against typed os@1 + ui@1 libraries"},

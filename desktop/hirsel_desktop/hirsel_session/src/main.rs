@@ -12,6 +12,7 @@ mod apps;
 mod board_client;
 mod eval_client;
 mod flatland_ui;
+mod hw;
 mod instances;
 mod js_client;
 mod painter;
@@ -382,6 +383,10 @@ enum ShellMsg {
     },
     Which {
         name: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    GetDevices {
+        mode: String,
         reply: oneshot::Sender<serde_json::Value>,
     },
     SshStatus {
@@ -4230,6 +4235,32 @@ impl HirselShell {
                 v
             }
             ShellBuiltin::Wm => self.wm_status_json(),
+            ShellBuiltin::Devices { mode } => match hw::collect_device_tree().await {
+                Ok(nodes) => match mode.as_str() {
+                    "pci" => hw::pci_rows(&nodes),
+                    "usb" => hw::usb_rows(&nodes),
+                    "unbound" | "missing" => hw::unbound_rows(&nodes),
+                    "dump" | "save" => match hw::write_hw_report(&nodes) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ok = false;
+                            serde_json::json!({ "ok": false, "error": format!("{e:#}") })
+                        }
+                    },
+                    "raw" | "full" => serde_json::json!({
+                        "total_nodes": nodes.len(),
+                        "pci": hw::pci_rows(&nodes),
+                        "usb": hw::usb_rows(&nodes),
+                        "unbound": hw::unbound_rows(&nodes),
+                        "nodes": nodes,
+                    }),
+                    _ => hw::all_rows(&nodes),
+                },
+                Err(e) => {
+                    ok = false;
+                    serde_json::json!({ "ok": false, "error": format!("device tree unavailable: {e:#}") })
+                }
+            },
             ShellBuiltin::Ssh { sub, rest } => match sub.as_str() {
                 "status" | "info" => self
                     .ssh_state
@@ -5470,6 +5501,26 @@ impl HirselShell {
             ShellMsg::Which { name, reply } => {
                 let _ = reply.send(self.which_command(&name));
             }
+            ShellMsg::GetDevices { mode, reply } => {
+                let out = match hw::collect_device_tree().await {
+                    Ok(nodes) => match mode.as_str() {
+                        "pci" => hw::pci_rows(&nodes),
+                        "usb" => hw::usb_rows(&nodes),
+                        "unbound" => hw::unbound_rows(&nodes),
+                        _ => serde_json::json!({
+                            "ok": true,
+                            "arch": std::env::consts::ARCH,
+                            "total_nodes": nodes.len(),
+                            "pci": hw::pci_rows(&nodes),
+                            "usb": hw::usb_rows(&nodes),
+                            "unbound": hw::unbound_rows(&nodes),
+                            "nodes": nodes,
+                        }),
+                    },
+                    Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+                };
+                let _ = reply.send(out);
+            }
             ShellMsg::SshStatus { reply } => {
                 let v = self
                     .ssh_state
@@ -6369,6 +6420,20 @@ async fn handle_http_conn(
                 .to_string();
             let (otx, orx) = oneshot::channel();
             let _ = tx.unbounded_send(ShellMsg::Which { name, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("GET", p) if p == "/_hirsel/devices" || p.starts_with("/_hirsel/devices?") => {
+            let mode = p
+                .split("mode=")
+                .nth(1)
+                .map(|s| s.split('&').next().unwrap_or("raw"))
+                .unwrap_or("raw")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::GetDevices { mode, reply: otx });
             match orx.await {
                 Ok(v) => ("200 OK", "application/json", v.to_string()),
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),

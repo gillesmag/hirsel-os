@@ -1513,7 +1513,7 @@ async fn list_completions(tx: &mut mpsc::UnboundedSender<ShellMsg>) -> Vec<Strin
     let mut items: Vec<String> = [
         "help", "ps", "mem", "cpu", "fs", "net", "rooms", "scale", "board", "tree", "apps",
         "audit", "egress", "sys", "hirsel", "repl", "units", "unit", "which", "spawn",
-        "instances", "send", "move", "close", "wm", "ssh", "def", "undef",
+        "instances", "send", "move", "close", "wm", "devices", "lspci", "lsusb", "hw", "ssh", "def", "undef",
         "defs", "history", "clear", "echo", "js", "agent", "vm", "acp", "ask", "source", "run",
         "rollback", "exit",
     ]
