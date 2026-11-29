@@ -42,6 +42,31 @@ index 135cb5b6ff7..4839a101048 100644
      "//products/microfuchsia",
      "//products/minimal",
      "//products/terminal",
+diff --git a/src/devices/block/drivers/ahci/meta/ahci.dml b/src/devices/block/drivers/ahci/meta/ahci.dml
+index 048e2c6a879..7e09b7fb2eb 100644
+--- a/src/devices/block/drivers/ahci/meta/ahci.dml
++++ b/src/devices/block/drivers/ahci/meta/ahci.dml
+@@ -8,6 +8,9 @@
+     program: {
+         binary: "driver/ahci.so",
+     },
++    capabilities: [
++        { service: "fuchsia.hardware.block.volume.Service" },
++    ],
+     use: [
+         {
+             name: "pci",
+@@ -27,4 +30,10 @@
+             bind: { protocol: "fuchsia.acpi.BIND_PROTOCOL.DEVICE" },
+         },
+     ],
++    expose: [
++        {
++            service: "fuchsia.hardware.block.volume.Service",
++            from: "self",
++        },
++    ],
+ }
 diff --git a/src/fonts/asset_providers/BUILD.bazel b/src/fonts/asset_providers/BUILD.bazel
 index b4b0732d31b..c1ffd59cd4f 100644
 --- a/src/fonts/asset_providers/BUILD.bazel
