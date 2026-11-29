@@ -65,6 +65,10 @@ struct EvalResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     json_out: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ui_tree: Option<Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    state_updates: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     unit_meta: Option<Value>,
     used_bytes: u64,
     compile_ms: u64,
@@ -81,6 +85,8 @@ impl EvalResponse {
             logs: Vec::new(),
             ops: Vec::new(),
             json_out: None,
+            ui_tree: None,
+            state_updates: Vec::new(),
             unit_meta: None,
             used_bytes: 0,
             compile_ms,
@@ -147,9 +153,10 @@ fn pkg_id(name: &str) -> PackageId {
 fn load_base(os_file: &Path) -> Result<CachedBase, String> {
     let core_pkg = pkg_id("core");
     let os_pkg = pkg_id("os");
+    let ui_pkg = pkg_id("ui");
 
     let mut core_sources_meta = Vec::with_capacity(EMBEDDED_CORE.len());
-    let mut corpus_sources = Vec::with_capacity(EMBEDDED_CORE.len() + 1);
+    let mut corpus_sources = Vec::with_capacity(EMBEDDED_CORE.len() + 2);
 
     for (stem, text) in EMBEDDED_CORE {
         let msrc = ModuleSource {
@@ -172,11 +179,17 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
         core_sources_meta.push(msrc);
     }
 
-    let os_text = std::fs::read_to_string(os_file).unwrap_or_else(|_| EMBEDDED_OS_HIRSEL.to_string());
+    let (os_path, ui_path) = if os_file.is_dir() {
+        (os_file.join("os.hirsel"), os_file.join("ui.hirsel"))
+    } else {
+        (os_file.to_path_buf(), os_file.with_file_name("ui.hirsel"))
+    };
+
+    let os_text = std::fs::read_to_string(&os_path).unwrap_or_else(|_| EMBEDDED_OS_HIRSEL.to_string());
     let os_msrc = ModuleSource {
         foreign: None,
         captured: None,
-        file: os_file.to_path_buf(),
+        file: os_path.clone(),
         modules: vec!["os".to_string()],
         signatures: false,
     };
@@ -186,13 +199,32 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
             package: os_pkg.clone(),
             modules: vec!["os".to_string()],
         },
-        file: os_file.to_path_buf(),
+        file: os_path,
         text: os_text,
         mode: os_mode,
     });
 
+    let ui_text = std::fs::read_to_string(&ui_path).unwrap_or_else(|_| EMBEDDED_UI_HIRSEL.to_string());
+    let ui_msrc = ModuleSource {
+        foreign: None,
+        captured: None,
+        file: ui_path.clone(),
+        modules: vec!["ui".to_string()],
+        signatures: false,
+    };
+    let ui_mode = ui_msrc.mode();
+    corpus_sources.push(CorpusSource {
+        module: ModulePath {
+            package: ui_pkg.clone(),
+            modules: vec!["ui".to_string()],
+        },
+        file: ui_path,
+        text: ui_text,
+        mode: ui_mode,
+    });
+
     let core_modules = core_sources_meta.len();
-    let os_modules = 1usize;
+    let os_modules = 2usize;
 
     let mut manifest = CorpusManifest {
         core: core_pkg.clone(),
@@ -206,9 +238,16 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
             },
             PackageManifest {
                 namespace: None,
-                package: os_pkg,
-                dependencies: vec![core_pkg],
+                package: os_pkg.clone(),
+                dependencies: vec![core_pkg.clone()],
                 sources: vec![os_msrc],
+                toolchain: false,
+            },
+            PackageManifest {
+                namespace: None,
+                package: ui_pkg,
+                dependencies: vec![core_pkg, os_pkg],
+                sources: vec![ui_msrc],
                 toolchain: false,
             },
         ],
@@ -278,13 +317,15 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
         let mut emitter = Emitter::new();
         let check: CoreCheck = program.check_lower(f, &mut emitter);
         emitter.seal();
-        if !check.refusals.is_empty() && path.0.package.name == "os" {
+        if !check.refusals.is_empty()
+            && (path.0.package.name == "os" || path.0.package.name == "ui")
+        {
             let errs: Vec<String> = check
                 .refusals
                 .iter()
                 .map(|r| format!("{}: [{}] {}", path, r.rule, r.message))
                 .collect();
-            return Err(format!("os library body refusal: {}", errs.join("; ")));
+            return Err(format!("os/ui library body refusal: {}", errs.join("; ")));
         }
         if check.refusals.is_empty() && check.gaps.is_empty() {
             if let Some(func_id) = check.function {
@@ -455,7 +496,7 @@ fn compile_to_joined(
     manifest.packages.push(PackageManifest {
         namespace: None,
         package: script_pkg.clone(),
-        dependencies: vec![pkg_id("core"), pkg_id("os")],
+        dependencies: vec![pkg_id("core"), pkg_id("os"), pkg_id("ui")],
         sources: vec![script_src],
         toolchain: false,
     });
@@ -667,12 +708,22 @@ fn execute_joined(
     let mut logs = Vec::new();
     let mut ops = Vec::new();
     let mut json_rows = Vec::<Value>::new();
+    let mut ui_tree: Option<Value> = None;
+    let mut state_updates = Vec::<Value>::new();
     for line in stdout_str.lines() {
         if let Some(msg) = line.strip_prefix("@HIRSEL_LOG ") {
             logs.push(msg.to_string());
         } else if let Some(op_json) = line.strip_prefix("@HIRSEL_OP ") {
             if let Ok(v) = serde_json::from_str::<Value>(op_json) {
                 ops.push(v);
+            }
+        } else if let Some(ui_json) = line.strip_prefix("@HIRSEL_UI ") {
+            if let Ok(v) = serde_json::from_str::<Value>(ui_json) {
+                ui_tree = Some(v);
+            }
+        } else if let Some(st_json) = line.strip_prefix("@HIRSEL_STATE ") {
+            if let Ok(v) = serde_json::from_str::<Value>(st_json) {
+                state_updates.push(v);
             }
         } else if let Some(raw_j) = line.strip_prefix("@HIRSEL_JSON ") {
             if let Ok(v) = serde_json::from_str::<Value>(raw_j) {
@@ -699,6 +750,8 @@ fn execute_joined(
             logs,
             ops,
             json_out,
+            ui_tree,
+            state_updates,
             unit_meta,
             used_bytes: report.used,
             compile_ms,
@@ -712,6 +765,8 @@ fn execute_joined(
             logs,
             ops: Vec::new(),
             json_out: None,
+            ui_tree: None,
+            state_updates: Vec::new(),
             unit_meta,
             used_bytes: report.used,
             compile_ms,
@@ -725,6 +780,8 @@ fn execute_joined(
             logs,
             ops: Vec::new(),
             json_out: None,
+            ui_tree: None,
+            state_updates: Vec::new(),
             unit_meta,
             used_bytes: report.used,
             compile_ms,
@@ -748,6 +805,8 @@ fn handle_request(
                 logs: vec!["check OK".to_string()],
                 ops: Vec::new(),
                 json_out: None,
+                ui_tree: None,
+                state_updates: Vec::new(),
                 unit_meta: None,
                 used_bytes: 0,
                 compile_ms,
@@ -792,6 +851,8 @@ fn handle_request(
                         )],
                         ops: Vec::new(),
                         json_out: None,
+                        ui_tree: None,
+                        state_updates: Vec::new(),
                         unit_meta: Some(meta),
                         used_bytes: 0,
                         compile_ms,
@@ -822,6 +883,8 @@ fn handle_request(
                 logs: Vec::new(),
                 ops: Vec::new(),
                 json_out: Some(Value::Array(list)),
+                ui_tree: None,
+                state_updates: Vec::new(),
                 unit_meta: None,
                 used_bytes: 0,
                 compile_ms: 0,
@@ -842,6 +905,8 @@ fn handle_request(
                 logs: Vec::new(),
                 ops: Vec::new(),
                 json_out: None,
+                ui_tree: None,
+                state_updates: Vec::new(),
                 unit_meta: None,
                 used_bytes: 0,
                 compile_ms: 0,

@@ -57,6 +57,11 @@ resource("hirsel_os_lib") {
   outputs = [ "data/hirsel/os/os.hirsel" ]
 }
 
+resource("hirsel_ui_lib") {
+  sources = [ "hirsel_src/os/ui.hirsel" ]
+  outputs = [ "data/hirsel/os/ui.hirsel" ]
+}
+
 resource("hirsel_wm_src") {
   sources = [ "hirsel_src/places/hirsel-wm/wm.hirsel" ]
   outputs = [ "data/hirsel/places/hirsel-wm/wm.hirsel" ]
@@ -177,6 +182,8 @@ rustc_binary("hirsel_shell_bin") {
     "src/apps.rs",
     "src/board_client.rs",
     "src/eval_client.rs",
+    "src/flatland_ui.rs",
+    "src/instances.rs",
     "src/js_client.rs",
     "src/main.rs",
     "src/painter.rs",
@@ -283,6 +290,7 @@ fuchsia_component("hirsel_shell_component") {
     ":hirsel_js_bin",
     ":hirsel_os_lib",
     ":hirsel_shell_bin",
+    ":hirsel_ui_lib",
     ":hirsel_vm_host_bin",
     ":hirsel_wm_bin",
     ":hirsel_wm_src",

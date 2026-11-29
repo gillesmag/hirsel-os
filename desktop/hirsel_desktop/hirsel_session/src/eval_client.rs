@@ -28,6 +28,10 @@ pub struct HirselEvalResult {
     #[serde(default)]
     pub json_out: Option<Value>,
     #[serde(default)]
+    pub ui_tree: Option<Value>,
+    #[serde(default)]
+    pub state_updates: Vec<Value>,
+    #[serde(default)]
     pub unit_meta: Option<Value>,
     #[serde(default)]
     pub used_bytes: u64,

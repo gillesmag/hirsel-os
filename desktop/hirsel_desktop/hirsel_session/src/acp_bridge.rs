@@ -296,6 +296,56 @@ pub fn mcp_tools_schema() -> Value {
                 },
                 "required": ["name"]
             }
+        },
+        {
+            "name": "os_instance_list",
+            "description": "List all live Hirsel ui@1 instances across Flatland and Figments renderers with state and UI trees.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "os_instance_spawn",
+            "description": "Spawn a new live instance of any compiled ui@1 unit (`counter`, `mon`, `browser`, `activity`, ...) on `flatland` or `figments`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "unit": { "type": "string" },
+                    "args": { "type": "string" },
+                    "target": { "type": "string", "enum": ["flatland", "figments"] }
+                },
+                "required": ["unit"]
+            }
+        },
+        {
+            "name": "os_instance_event",
+            "description": "Send a typed UI event to a live ui@1 instance and return its updated state & UI tree.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "event": { "type": "string" },
+                    "field": { "type": "string" },
+                    "value": { "type": "string" }
+                },
+                "required": ["id", "event"]
+            }
+        },
+        {
+            "name": "os_instance_close",
+            "description": "Close a live ui@1 instance by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "os_which",
+            "description": "Resolve exact provenance (alias, builtin, system-unit, unit, or live-app) and shadowing for a hirsel-sh command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
         }
     ])
 }

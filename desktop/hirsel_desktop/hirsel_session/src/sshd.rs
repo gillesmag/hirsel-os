@@ -1512,7 +1512,8 @@ async fn exec_via_shell(
 async fn list_completions(tx: &mut mpsc::UnboundedSender<ShellMsg>) -> Vec<String> {
     let mut items: Vec<String> = [
         "help", "ps", "mem", "cpu", "fs", "net", "rooms", "scale", "board", "tree", "apps",
-        "audit", "egress", "sys", "hirsel", "repl", "units", "unit", "ssh", "def", "undef",
+        "audit", "egress", "sys", "hirsel", "repl", "units", "unit", "which", "spawn",
+        "instances", "send", "move", "close", "wm", "ssh", "def", "undef",
         "defs", "history", "clear", "echo", "js", "agent", "vm", "acp", "ask", "source", "run",
         "rollback", "exit",
     ]

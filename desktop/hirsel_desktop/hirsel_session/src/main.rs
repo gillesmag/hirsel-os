@@ -11,6 +11,8 @@ mod agent_client;
 mod apps;
 mod board_client;
 mod eval_client;
+mod flatland_ui;
+mod instances;
 mod js_client;
 mod painter;
 mod repl;
@@ -353,6 +355,35 @@ enum ShellMsg {
         name: String,
         reply: oneshot::Sender<serde_json::Value>,
     },
+    InstancesList {
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    InstanceSpawn {
+        unit: String,
+        args: String,
+        target: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    InstanceEvent {
+        id: String,
+        event: String,
+        field: String,
+        value: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    InstanceMove {
+        id: String,
+        target: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    InstanceClose {
+        id: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    Which {
+        name: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
     SshStatus {
         reply: oneshot::Sender<serde_json::Value>,
     },
@@ -386,6 +417,23 @@ struct WebViewport {
     border_transform: fland::TransformId,
     border_content: fland::ContentId,
     view_ref: Option<fviews::ViewRef>,
+    attached: bool,
+}
+
+struct InstancePaneSurface {
+    border_transform: fland::TransformId,
+    border_content: fland::ContentId,
+    transform: fland::TransformId,
+    surface: Option<painter::CpuSurface>,
+    attached: bool,
+}
+
+struct BrowserSurfaceFrame {
+    _frame: fweb::FrameProxy,
+    nav: fweb::NavigationControllerProxy,
+    viewport_transform: fland::TransformId,
+    viewport_content: fland::ContentId,
+    current_url: String,
     attached: bool,
 }
 
@@ -433,6 +481,14 @@ struct HirselShell {
     repl: HirselReplState,
     app_registry: AppRegistry,
     figments_ui_tree: serde_json::Value,
+    instances: instances::InstanceRegistry,
+    instance_panes: HashMap<String, InstancePaneSurface>,
+    shared_browser_ctx: Option<fweb::ContextProxy>,
+    browser_surfaces: HashMap<String, BrowserSurfaceFrame>,
+    ui_hitboxes: Vec<flatland_ui::UiHitBox>,
+    focused_instance: Option<String>,
+    wm_last_layout: Option<instances::WmLayoutPlan>,
+    wm_last_good_source: String,
 
     // Compositor-owned unforgeable Origin/URL Bar above Web #2
     web_bar_transform: fland::TransformId,
@@ -1005,6 +1061,14 @@ impl HirselShell {
             repl: HirselReplState::load(),
             app_registry,
             figments_ui_tree: serde_json::json!({}),
+            instances: instances::InstanceRegistry::load(),
+            instance_panes: HashMap::new(),
+            shared_browser_ctx: None,
+            browser_surfaces: HashMap::new(),
+            ui_hitboxes: Vec::new(),
+            focused_instance: None,
+            wm_last_layout: None,
+            wm_last_good_source: instances::BUILTIN_WM_HIRSEL.to_string(),
             web_bar_transform,
             web_bar_surface: None,
             web_bar_attached: false,
@@ -1058,6 +1122,13 @@ impl HirselShell {
             let _ = shell.run_live_app("shell").await;
             let _ = shell.run_live_app("activity").await;
             let _ = shell.run_live_app("applet_monitor").await;
+            // Seed built-in system `ui@1` units (`counter`, `mon`, `browser`, `activity`, `wm`)
+            // into `/data/units/` if not already customized on disk.
+            for (bname, bsrc) in instances::BUILTIN_SYSTEM_UNITS {
+                if !shell.repl.units.contains_key(*bname) {
+                    shell.repl.record_compiled_unit(bname, (*bsrc).to_string(), None);
+                }
+            }
             let saved_units: Vec<(String, String)> = shell
                 .repl
                 .units
@@ -1065,9 +1136,24 @@ impl HirselShell {
                 .map(|(n, r)| (n.clone(), r.source.clone()))
                 .collect();
             for (uname, usrc) in saved_units {
-                let _ = shell.compile_hirsel_unit(&uname, &usrc).await;
+                let r = shell.compile_hirsel_unit(&uname, &usrc).await;
+                if uname == "wm" && r["ok"].as_bool() != Some(true) {
+                    warn!("Persisted /data/units/wm.hirsel failed invariant guard; restoring built-in wm");
+                    let _ = shell.compile_hirsel_unit("wm", instances::BUILTIN_WM_HIRSEL).await;
+                }
             }
             shell.shell_state.units_count = shell.repl.units.len();
+
+            // Hydrate any persisted live UI instances from `/data/instances.json`
+            let persisted_ids: Vec<String> = shell
+                .instances
+                .instances
+                .iter()
+                .map(|i| i.id.clone())
+                .collect();
+            for id in persisted_ids {
+                let _ = shell.dispatch_instance_event(&id, "init", "", "").await;
+            }
         }
 
         // First scene commit will flush as soon as OnNextFrameBegin delivers credits (immediately after initial present)
@@ -1238,6 +1324,144 @@ impl HirselShell {
         Ok(())
     }
 
+    async fn ensure_shared_browser_ctx(&mut self) -> Result<Option<fweb::ContextProxy>> {
+        if let Some(ref ctx) = self.shared_browser_ctx {
+            return Ok(Some(ctx.clone()));
+        }
+        let Some(provider) = self.web_provider.clone() else {
+            return Ok(None);
+        };
+        let svc_dir = fuchsia_fs::directory::open_in_namespace("/svc", fio::PERM_READABLE)
+            .context("open /svc for shared browser Context")?;
+        let svc_client = svc_dir
+            .into_client_end()
+            .map_err(|_| anyhow::anyhow!("into_client_end(/svc) failed"))?;
+        let (context, context_server) = create_proxy::<fweb::ContextMarker>();
+        provider.create(
+            fweb::CreateContextParams {
+                service_directory: Some(svc_client),
+                features: Some(
+                    fweb::ContextFeatureFlags::NETWORK | fweb::ContextFeatureFlags::KEYBOARD,
+                ),
+                user_agent_product: Some("HirselOS-BrowserPane".to_string()),
+                user_agent_version: Some("0.1".to_string()),
+                ..Default::default()
+            },
+            context_server,
+        )?;
+        self.shared_browser_ctx = Some(context.clone());
+        Ok(Some(context))
+    }
+
+    async fn ensure_browser_surface(
+        &mut self,
+        surface_id: &str,
+        url: &str,
+        w: u32,
+        h: u32,
+    ) -> Result<bool> {
+        if let Some(existing) = self.browser_surfaces.get_mut(surface_id) {
+            if !url.is_empty() && existing.current_url != url {
+                existing.current_url = url.to_string();
+                let nav = existing.nav.clone();
+                let u = url.to_string();
+                fasync::Task::local(async move {
+                    let _ = nav.load_url(&u, fweb::LoadUrlParams::default()).await;
+                })
+                .detach();
+            }
+            return Ok(true);
+        }
+        let Some(ctx) = self.ensure_shared_browser_ctx().await? else {
+            return Ok(false);
+        };
+        let (frame, frame_server) = create_proxy::<fweb::FrameMarker>();
+        ctx.create_frame_with_params(
+            fweb::CreateFrameParams {
+                debug_name: Some(format!("hirsel-ui-{surface_id}")),
+                ..Default::default()
+            },
+            frame_server,
+        )?;
+        let (view_creation_token, viewport_creation_token) = new_view_creation_token_pair();
+        frame.create_view2(fweb::CreateView2Args {
+            view_creation_token: Some(view_creation_token),
+            ..Default::default()
+        })?;
+        let (nav, nav_server) = create_proxy::<fweb::NavigationControllerMarker>();
+        frame.get_navigation_controller(nav_server)?;
+        if !url.is_empty() {
+            let nav_clone = nav.clone();
+            let u = url.to_string();
+            fasync::Task::local(async move {
+                let _ = nav_clone.load_url(&u, fweb::LoadUrlParams::default()).await;
+            })
+            .detach();
+        }
+        let (_child_watcher, child_watcher_req) = create_proxy::<fland::ChildViewWatcherMarker>();
+        let viewport_content = self.id_gen.next_content_id();
+        let viewport_transform = self.id_gen.next_transform_id();
+        self.flatland.create_viewport(
+            &viewport_content,
+            viewport_creation_token,
+            &fland::ViewportProperties {
+                logical_size: Some(fmath::SizeU { width: w.max(64), height: h.max(64) }),
+                ..Default::default()
+            },
+            child_watcher_req,
+        )?;
+        self.flatland.create_transform(&viewport_transform)?;
+        self.flatland.set_content(&viewport_transform, &viewport_content)?;
+        self.browser_surfaces.insert(
+            surface_id.to_string(),
+            BrowserSurfaceFrame {
+                _frame: frame,
+                nav,
+                viewport_transform,
+                viewport_content,
+                current_url: url.to_string(),
+                attached: false,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn evaluate_wm_layout(&mut self, plan: &ScenePlan) -> Option<instances::WmLayoutPlan> {
+        let flatland_ids = self.instances.flatland_ids();
+        let ev = self.eval_client.as_mut()?;
+        let stdin = instances::build_wm_stdin(
+            plan.w as u32,
+            plan.h as u32,
+            TOP_BAR_H,
+            plan.split_x_pct as u32,
+            plan.split_y_pct as u32,
+            &plan.focused,
+            plan.sas,
+            &plan.room,
+            plan.layout.vm_dev.is_some(),
+            plan.layout.activity.is_some(),
+            plan.layout.web.is_some(),
+            &flatland_ids,
+        );
+        let res = ev.run_unit("wm", &stdin, 8 * 1024 * 1024).await.ok()?;
+        if !res.ok {
+            return None;
+        }
+        let json_out = res.json_out?;
+        let wm_plan = instances::WmLayoutPlan::from_json(&json_out).ok()?;
+        let pane_refs: Vec<&str> = flatland_ids.iter().map(|s| s.as_str()).collect();
+        if wm_plan
+            .validate_normal(plan.w as i32, plan.h as i32, TOP_BAR_H as i32, &pane_refs)
+            .is_err()
+        {
+            return None;
+        }
+        if plan.sas && wm_plan.validate_sas_locked().is_err() {
+            return None;
+        }
+        Some(wm_plan)
+    }
+
     fn place_border_and_inner(
         flatland: &fland::FlatlandProxy,
         border_transform: &fland::TransformId,
@@ -1265,9 +1489,29 @@ impl HirselShell {
             return Ok(());
         }
         self.scene_dirty = false;
-        let plan = self.wm.latest.clone();
+        let mut plan = self.wm.latest.clone();
         let sw = plan.w as u32;
         let sh = plan.h as u32;
+
+        // Evaluate live-editable Hirsel `wm` unit for dynamic multi-window + Flatland instance layout!
+        let wm_layout = self.evaluate_wm_layout(&plan).await;
+        let mut dynamic_panes: Vec<(String, instances::LayoutRect)> = Vec::new();
+        if let Some(ref wl) = wm_layout {
+            if let Some(r) = wl.figments {
+                plan.layout.figments = RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 };
+            }
+            if let Some(r) = wl.vm_dev {
+                plan.layout.vm_dev = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+            }
+            if let Some(r) = wl.activity {
+                plan.layout.activity = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+            }
+            if let Some(r) = wl.web {
+                plan.layout.web = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+            }
+            dynamic_panes = wl.panes.clone();
+        }
+        self.wm_last_layout = wm_layout;
 
         // Lazily spawn isolated Chromium Context #2 when web pane is toggled ON (separate :7712 server!)
         if plan.layout.web.is_some() && self.untrusted_web.is_none() {
@@ -1332,6 +1576,19 @@ impl HirselShell {
                 let _ = self.flatland.remove_child(&self.ui_root_transform, &web.border_transform);
                 let _ = self.flatland.remove_child(&self.ui_root_transform, &web.viewport_transform);
                 web.attached = false;
+            }
+        }
+        for pane in self.instance_panes.values_mut() {
+            if pane.attached {
+                let _ = self.flatland.remove_child(&self.ui_root_transform, &pane.border_transform);
+                let _ = self.flatland.remove_child(&self.ui_root_transform, &pane.transform);
+                pane.attached = false;
+            }
+        }
+        for bsurf in self.browser_surfaces.values_mut() {
+            if bsurf.attached {
+                let _ = self.flatland.remove_child(&self.ui_root_transform, &bsurf.viewport_transform);
+                bsurf.attached = false;
             }
         }
         if self.ceremony_attached {
@@ -1533,6 +1790,146 @@ impl HirselShell {
             self.web_bar_attached = true;
             web.attached = true;
         }
+
+        // Layer 3b: Dynamic Flatland `ui@1` Instance Panes + Multi-Frame Isolated Browser Surfaces
+        let mut new_hitboxes: Vec<flatland_ui::UiHitBox> = Vec::new();
+        let mut active_surface_ids: Vec<String> = Vec::new();
+        let active_pane_ids: Vec<String> = dynamic_panes.iter().map(|(id, _)| id.clone()).collect();
+        self.instance_panes.retain(|k, _| active_pane_ids.contains(k));
+
+        for (inst_id, rect) in &dynamic_panes {
+            let Some(inst) = self.instances.get(inst_id).cloned() else {
+                continue;
+            };
+            let rw = rect.w.max(64) as u32;
+            let rh = rect.h.max(64) as u32;
+            if !self.instance_panes.contains_key(inst_id) {
+                let border_transform = self.id_gen.next_transform_id();
+                let border_content = self.id_gen.next_content_id();
+                let transform = self.id_gen.next_transform_id();
+                self.flatland.create_transform(&border_transform)?;
+                self.flatland.create_filled_rect(&border_content)?;
+                self.flatland.set_content(&border_transform, &border_content)?;
+                self.flatland.create_transform(&transform)?;
+                self.instance_panes.insert(
+                    inst_id.clone(),
+                    InstancePaneSurface {
+                        border_transform,
+                        border_content,
+                        transform,
+                        surface: None,
+                        attached: false,
+                    },
+                );
+            }
+            let need_alloc = self
+                .instance_panes
+                .get(inst_id)
+                .and_then(|p| p.surface.as_ref())
+                .map(|s| s.width != rw || s.height != rh)
+                .unwrap_or(true);
+            if need_alloc {
+                let cid = self.id_gen.next_content_id();
+                let surf = painter::CpuSurface::new(
+                    &format!("hirsel-ui-{inst_id}"),
+                    rw,
+                    rh,
+                    &self.flatland,
+                    cid,
+                    fland::BlendMode::Src,
+                )
+                .await?;
+                if let Some(p) = self.instance_panes.get_mut(inst_id) {
+                    self.flatland.set_content(&p.transform, &surf.content_id)?;
+                    p.surface = Some(surf);
+                }
+            }
+            let is_focused = self.focused_instance.as_deref() == Some(inst_id.as_str());
+            let mut pane_surfaces: Vec<flatland_ui::SurfaceSlot> = Vec::new();
+            if let Some(p) = self.instance_panes.get(inst_id)
+                && let Some(ref surf) = p.surface
+            {
+                let mut out_opt = None;
+                surf.paint_with(|c| {
+                    out_opt = Some(flatland_ui::paint_instance_pane(
+                        c,
+                        *rect,
+                        &inst,
+                        &self.instances,
+                        is_focused,
+                        &theme,
+                    ));
+                });
+                if let Some(out) = out_opt {
+                    new_hitboxes.extend(out.hitboxes);
+                    pane_surfaces.extend(out.surfaces);
+                }
+                let col = if is_focused {
+                    painter::rgba_to_f(pal.cobalt)
+                } else {
+                    painter::rgba_to_f(pal.line_strong)
+                };
+                let rj = RectJson {
+                    x: rect.x as u64,
+                    y: rect.y as u64,
+                    w: rect.w as u64,
+                    h: rect.h as u64,
+                };
+                Self::place_border_and_inner(
+                    &self.flatland,
+                    &p.border_transform,
+                    &p.border_content,
+                    &p.transform,
+                    &rj,
+                    col,
+                )?;
+                self.flatland.add_child(&self.ui_root_transform, &p.border_transform)?;
+                self.flatland.add_child(&self.ui_root_transform, &p.transform)?;
+            }
+            if let Some(p) = self.instance_panes.get_mut(inst_id) {
+                p.attached = true;
+            }
+
+            // Attach embedded foreign surfaces (`ui.surface("browser", id, url)`) above the pane surface
+            for slot in pane_surfaces {
+                if slot.kind == "browser" && slot.w >= 64 && slot.h >= 64 {
+                    active_surface_ids.push(slot.surface_id.clone());
+                    if self
+                        .ensure_browser_surface(
+                            &slot.surface_id,
+                            &slot.url,
+                            slot.w as u32,
+                            slot.h as u32,
+                        )
+                        .await
+                        .unwrap_or(false)
+                        && let Some(bs) = self.browser_surfaces.get_mut(&slot.surface_id)
+                    {
+                        let _ = self.flatland.set_viewport_properties(
+                            &bs.viewport_content,
+                            &fland::ViewportProperties {
+                                logical_size: Some(fmath::SizeU {
+                                    width: slot.w as u32,
+                                    height: slot.h as u32,
+                                }),
+                                ..Default::default()
+                            },
+                        );
+                        let _ = self.flatland.set_translation(
+                            &bs.viewport_transform,
+                            &fmath::Vec_ { x: slot.x, y: slot.y },
+                        );
+                        let _ = self.flatland.add_child(
+                            &self.ui_root_transform,
+                            &bs.viewport_transform,
+                        );
+                        bs.attached = true;
+                    }
+                }
+            }
+        }
+        self.browser_surfaces.retain(|k, _| active_surface_ids.contains(k));
+        self.ui_hitboxes = new_hitboxes;
 
         // Layer 4: Compositor-owned Top Trust Bar (above all viewports)
         self.flatland.add_child(&self.ui_root_transform, &self.top_bar_transform)?;
@@ -1814,7 +2211,13 @@ impl HirselShell {
             settings_json: self.settings_public_json(),
             acp_json: self.acp_cache.clone(),
         };
-        let tree = script::build_os_tree(&inp);
+        let mut tree = script::build_os_tree(&inp);
+        if self.wm.latest.capture_allowed {
+            if let Some(obj) = tree.as_object_mut() {
+                obj.insert("instances".to_string(), self.instances.to_json_list());
+                obj.insert("wm".to_string(), self.wm_status_json());
+            }
+        }
         let stdin = script::encode_hirsel_stdin(&inp, &tree);
         (tree, stdin)
     }
@@ -2255,6 +2658,41 @@ impl HirselShell {
                     let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
                     results.push(serde_json::json!({ "op": op, "result": v }));
                 }
+                "instance_spawn" => {
+                    mutated = true;
+                    let unit = op_val["unit"].as_str().unwrap_or("");
+                    let args = op_val["args"].as_str().unwrap_or("");
+                    let target = instances::RenderTarget::parse(
+                        op_val["target"].as_str().unwrap_or("flatland"),
+                    )
+                    .unwrap_or(instances::RenderTarget::Flatland);
+                    let res = Box::pin(self.spawn_instance(unit, args, target)).await;
+                    results.push(serde_json::json!({ "op": op, "result": res }));
+                }
+                "instance_event" => {
+                    mutated = true;
+                    let id = op_val["id"].as_str().unwrap_or("");
+                    let ev = op_val["event"].as_str().unwrap_or("");
+                    let val = op_val["value"].as_str().unwrap_or("");
+                    let res = Box::pin(self.dispatch_instance_event(id, ev, "", val)).await;
+                    results.push(serde_json::json!({ "op": op, "result": res }));
+                }
+                "instance_move" => {
+                    mutated = true;
+                    let id = op_val["id"].as_str().unwrap_or("");
+                    let target = instances::RenderTarget::parse(
+                        op_val["target"].as_str().unwrap_or("flatland"),
+                    )
+                    .unwrap_or(instances::RenderTarget::Flatland);
+                    let res = Box::pin(self.move_instance(id, target)).await;
+                    results.push(serde_json::json!({ "op": op, "result": res }));
+                }
+                "instance_close" => {
+                    mutated = true;
+                    let id = op_val["id"].as_str().unwrap_or("");
+                    let res = Box::pin(self.close_instance(id)).await;
+                    results.push(serde_json::json!({ "op": op, "result": res }));
+                }
                 other => {
                     results.push(serde_json::json!({ "op": other, "ok": false, "error": "unknown os@1 op" }));
                 }
@@ -2606,6 +3044,31 @@ impl HirselShell {
                                     .unwrap_or_default();
                                 self.run_hirsel_unit(uname, &uargs).await
                             }
+                            "os_instance_list" => self.instances.to_json_list(),
+                            "os_instance_spawn" => {
+                                let unit = args["unit"].as_str().unwrap_or("");
+                                let uargs = args["args"].as_str().unwrap_or("");
+                                let target = instances::RenderTarget::parse(
+                                    args["target"].as_str().unwrap_or("flatland"),
+                                )
+                                .unwrap_or(instances::RenderTarget::Flatland);
+                                self.spawn_instance(unit, uargs, target).await
+                            }
+                            "os_instance_event" => {
+                                let iid = args["id"].as_str().unwrap_or("");
+                                let ev = args["event"].as_str().unwrap_or("");
+                                let fld = args["field"].as_str().unwrap_or("");
+                                let val = args["value"].as_str().unwrap_or("");
+                                self.dispatch_instance_event(iid, ev, fld, val).await
+                            }
+                            "os_instance_close" => {
+                                let iid = args["id"].as_str().unwrap_or("");
+                                self.close_instance(iid).await
+                            }
+                            "os_which" => {
+                                let q = args["name"].as_str().unwrap_or("");
+                                self.which_command(q)
+                            }
                             other => serde_json::json!({ "ok": false, "error": format!("unknown MCP tool '{other}'") }),
                         };
                         Ok(serde_json::json!({
@@ -2639,6 +3102,65 @@ impl HirselShell {
         hdr
     }
 
+    async fn verify_wm_unit_invariants(&mut self) -> Result<()> {
+        let ev = self
+            .eval_client
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("hirsel-eval unavailable"))?;
+
+        // Dry-run #1: Multi-window normal layout (Shell + 2 dynamic Flatland panes)
+        let test_panes = vec!["counter#1".to_string(), "browser#1".to_string()];
+        let stdin_normal = instances::build_wm_stdin(
+            1280,
+            800,
+            TOP_BAR_H,
+            50,
+            50,
+            "figments",
+            false,
+            "darkroom",
+            true,
+            false,
+            false,
+            &test_panes,
+        );
+        let r1 = ev.run_unit("wm", &stdin_normal, 8 * 1024 * 1024).await?;
+        if !r1.ok {
+            anyhow::bail!("wm dry-run failed: {}", r1.diagnostics.join("; "));
+        }
+        let j1 = r1
+            .json_out
+            .ok_or_else(|| anyhow::anyhow!("wm dry-run emitted no @HIRSEL_JSON layout"))?;
+        let plan1 = instances::WmLayoutPlan::from_json(&j1)?;
+        plan1.validate_normal(1280, 800, TOP_BAR_H as i32, &["counter#1", "browser#1"])?;
+
+        // Dry-run #2: SAS lockdown security invariant (`capture_allowed == false`, `focused == "trusted_chrome"`)
+        let stdin_sas = instances::build_wm_stdin(
+            1280,
+            800,
+            TOP_BAR_H,
+            50,
+            50,
+            "figments",
+            true,
+            "darkroom",
+            true,
+            false,
+            false,
+            &[],
+        );
+        let r2 = ev.run_unit("wm", &stdin_sas, 8 * 1024 * 1024).await?;
+        if !r2.ok {
+            anyhow::bail!("wm SAS dry-run failed: {}", r2.diagnostics.join("; "));
+        }
+        let j2 = r2
+            .json_out
+            .ok_or_else(|| anyhow::anyhow!("wm SAS dry-run emitted no @HIRSEL_JSON layout"))?;
+        let plan2 = instances::WmLayoutPlan::from_json(&j2)?;
+        plan2.validate_sas_locked()?;
+        Ok(())
+    }
+
     async fn compile_hirsel_unit(&mut self, name: &str, source: &str) -> serde_json::Value {
         if !self.wm.latest.capture_allowed {
             return serde_json::json!({ "ok": false, "error": "blocked during SAS lockdown" });
@@ -2653,8 +3175,28 @@ impl HirselShell {
         let Some(ev) = self.eval_client.as_mut() else {
             return serde_json::json!({ "ok": false, "error": "hirsel-eval unavailable" });
         };
-        match ev.compile_unit(name, source).await {
+        let compiled = ev.compile_unit(name, source).await;
+        match compiled {
             Ok(res) if res.ok => {
+                // Non-brickable invariant guard for live-editable `wm` unit!
+                if name == "wm" {
+                    if let Err(guard_err) = self.verify_wm_unit_invariants().await {
+                        // Roll back `wm` in `hirsel-eval` to last known-good source immediately!
+                        let rollback_src = self.wm_last_good_source.clone();
+                        if let Some(ev2) = self.eval_client.as_mut() {
+                            let _ = ev2.compile_unit("wm", &rollback_src).await;
+                        }
+                        self.audit_log.push(format!("wm GUARD REJECTED: {guard_err:#}"));
+                        return serde_json::json!({
+                            "ok": false,
+                            "guard_rejected": true,
+                            "error": format!("wm invariant guard rejected update: {guard_err:#}"),
+                            "compile_ms": res.compile_ms,
+                        });
+                    }
+                    self.wm_last_good_source = source.to_string();
+                }
+
                 let rec = self.repl.record_compiled_unit(
                     name,
                     source.to_string(),
@@ -2665,11 +3207,24 @@ impl HirselShell {
                     "unit COMPILE {name} rev {} ({} IR fns, {}ms)",
                     rec.rev, rec.functions, rec.compile_ms
                 ));
+
+                // Live hot-reload: if `wm` updated, re-tile desktop immediately;
+                // if a UI unit updated, refresh all running instances preserving their persisted state!
+                if name == "wm" {
+                    let _ = self.apply_scene().await;
+                } else {
+                    let inst_ids = self.instances.ids_for_unit(name);
+                    for id in inst_ids {
+                        let _ = self.dispatch_instance_event(&id, "hot_reload", "", "").await;
+                    }
+                }
+
                 serde_json::json!({
                     "ok": true,
                     "unit": rec,
                     "logs": res.logs,
                     "compile_ms": res.compile_ms,
+                    "wm_verified": name == "wm",
                 })
             }
             Ok(res) => serde_json::json!({
@@ -2723,6 +3278,204 @@ impl HirselShell {
         let removed = self.repl.remove_unit(name);
         self.shell_state.units_count = self.repl.units.len();
         serde_json::json!({ "ok": removed, "dropped": name })
+    }
+
+    fn which_command(&self, raw_name: &str) -> serde_json::Value {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "usage: which <command>" });
+        }
+        let mut hits: Vec<serde_json::Value> = Vec::new();
+        if let Some(body) = self.shell_state.defs.get(name) {
+            hits.push(serde_json::json!({
+                "kind": "alias",
+                "source": "/data/shell.json",
+                "detail": body,
+            }));
+        }
+        if shell::is_shell_builtin_name(name) {
+            hits.push(serde_json::json!({
+                "kind": "builtin",
+                "source": "hirsel_session/src/shell.rs",
+                "detail": "built-in hirsel-sh command",
+            }));
+        }
+        if let Some(u) = self.repl.units.get(name) {
+            let is_sys = instances::BUILTIN_SYSTEM_UNITS.iter().any(|(n, _)| *n == name);
+            hits.push(serde_json::json!({
+                "kind": if is_sys { "system-unit" } else { "unit" },
+                "source": format!("/data/units/{name}.hirsel"),
+                "detail": format!("CoreIR rev {} ({} fns, {} runs)", u.rev, u.functions, u.runs),
+            }));
+        }
+        if let Some(app) = self.app_registry.get(name) {
+            hits.push(serde_json::json!({
+                "kind": "live-app",
+                "source": format!("/data/apps/{name}.hirsel"),
+                "detail": format!("{} (rev {}, editable={})", app.title, app.rev, app.editable),
+            }));
+        }
+        if hits.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "name": name,
+                "found": false,
+                "error": format!("`{name}` not found in aliases, builtins, /data/units, or /data/apps"),
+            });
+        }
+        let active = hits.remove(0);
+        serde_json::json!({
+            "ok": true,
+            "name": name,
+            "found": true,
+            "kind": active["kind"],
+            "source": active["source"],
+            "detail": active["detail"],
+            "shadowed": hits,
+        })
+    }
+
+    async fn spawn_instance(
+        &mut self,
+        unit: &str,
+        args: &str,
+        target: instances::RenderTarget,
+    ) -> serde_json::Value {
+        let unit = unit.trim();
+        if unit.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "usage: spawn <unit> [args...] [--in flatland|figments]" });
+        }
+        if !self.repl.units.contains_key(unit) {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("unit `{unit}` not compiled (run `units` to list available units)")
+            });
+        }
+        let id = self.instances.spawn(unit, args, target);
+        self.audit_log.push(format!("instance SPAWN {id} (unit={unit}, target={})", target.as_str()));
+        let res = self.dispatch_instance_event(&id, "init", "", "").await;
+        if target == instances::RenderTarget::Flatland {
+            self.focused_instance = Some(id.clone());
+            let _ = self.apply_scene().await;
+        }
+        res
+    }
+
+    async fn dispatch_instance_event(
+        &mut self,
+        id: &str,
+        event: &str,
+        field: &str,
+        value: &str,
+    ) -> serde_json::Value {
+        let Some(inst) = self.instances.get(id).cloned() else {
+            return serde_json::json!({ "ok": false, "error": format!("instance `{id}` not found") });
+        };
+        let _ = self.collect_activity().await;
+        let (_, base_stdin) = self.build_tree_and_stdin();
+        let stdin = instances::build_instance_stdin(
+            &base_stdin,
+            &inst,
+            event,
+            field,
+            value,
+            inst.w,
+            inst.h,
+        );
+        let res = match self.eval_client.as_mut() {
+            Some(ev) => match ev.run_unit(&inst.unit, &stdin, 16 * 1024 * 1024).await {
+                Ok(r) => r,
+                Err(e) => return serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+            },
+            None => return serde_json::json!({ "ok": false, "error": "hirsel-eval unavailable" }),
+        };
+        if !res.ok {
+            return serde_json::json!({
+                "ok": false,
+                "id": id,
+                "unit": inst.unit,
+                "diagnostics": res.diagnostics,
+            });
+        }
+        self.instances
+            .apply_eval_output(id, res.ui_tree.clone(), &res.state_updates);
+        if !res.ops.is_empty() {
+            let _ = self.apply_hirsel_ops(&res.ops, Some(&inst.unit)).await;
+        }
+        if inst.target == instances::RenderTarget::Flatland {
+            let _ = self.apply_scene().await;
+        }
+        let updated = self.instances.get(id).cloned();
+        serde_json::json!({
+            "ok": true,
+            "id": id,
+            "unit": inst.unit,
+            "target": inst.target.as_str(),
+            "event": event,
+            "state": updated.as_ref().map(|u| serde_json::Value::Object(u.state.clone())).unwrap_or(serde_json::json!({})),
+            "ui_tree": updated.as_ref().and_then(|u| u.ui_tree.clone()),
+            "rev": updated.as_ref().map(|u| u.rev).unwrap_or(0),
+            "compile_ms": res.compile_ms,
+            "run_ms": res.run_ms,
+        })
+    }
+
+    async fn move_instance(
+        &mut self,
+        id: &str,
+        target: instances::RenderTarget,
+    ) -> serde_json::Value {
+        if !self.instances.move_target(id, target) {
+            return serde_json::json!({ "ok": false, "error": format!("instance `{id}` not found") });
+        }
+        if target == instances::RenderTarget::Figments && self.focused_instance.as_deref() == Some(id) {
+            self.focused_instance = None;
+        }
+        self.audit_log.push(format!("instance MOVE {id} -> {}", target.as_str()));
+        let res = self.dispatch_instance_event(id, "renderer_changed", "", target.as_str()).await;
+        let _ = self.apply_scene().await;
+        res
+    }
+
+    async fn close_instance(&mut self, id: &str) -> serde_json::Value {
+        let Some(removed) = self.instances.close(id) else {
+            return serde_json::json!({ "ok": false, "error": format!("instance `{id}` not found") });
+        };
+        if self.focused_instance.as_deref() == Some(id) {
+            self.focused_instance = None;
+        }
+        self.audit_log.push(format!("instance CLOSE {id} (unit={})", removed.unit));
+        let _ = self.apply_scene().await;
+        serde_json::json!({ "ok": true, "closed": id, "unit": removed.unit })
+    }
+
+    fn wm_status_json(&self) -> serde_json::Value {
+        let wm_rec = self.repl.units.get("wm");
+        let panes: Vec<serde_json::Value> = self
+            .wm_last_layout
+            .as_ref()
+            .map(|l| {
+                l.panes
+                    .iter()
+                    .map(|(id, r)| serde_json::json!({ "id": id, "x": r.x, "y": r.y, "w": r.w, "h": r.h }))
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({
+            "unit": "wm",
+            "source_path": "/data/units/wm.hirsel",
+            "rev": wm_rec.map(|r| r.rev).unwrap_or(0),
+            "functions": wm_rec.map(|r| r.functions).unwrap_or(0),
+            "top_badge": self.wm_last_layout.as_ref().map(|l| l.top_badge.as_str()).unwrap_or("wm@hirsel"),
+            "screen": format!("{}x{}", self.wm.latest.w, self.wm.latest.h),
+            "split_x_pct": self.wm.latest.split_x_pct,
+            "split_y_pct": self.wm.latest.split_y_pct,
+            "focused": self.focused_instance.as_deref().unwrap_or(&self.wm.latest.focused),
+            "sas": self.wm.latest.sas,
+            "capture_allowed": self.wm.latest.capture_allowed,
+            "flatland_panes": panes,
+            "hint": "Inspect via `source wm`, edit live via `:paste wm` (protected by non-brickable invariant guard)",
+        })
     }
 
     async fn eval_repl_line(&mut self, raw_line: &str) -> serde_json::Value {
@@ -3179,13 +3932,16 @@ impl HirselShell {
                 ok = res["ok"].as_bool().unwrap_or(false);
                 res
             }
-            ShellBuiltin::AppSource { name } => match self.app_registry.get(&name) {
-                Some(rec) => serde_json::Value::String(rec.source.clone()),
-                None => {
+            ShellBuiltin::AppSource { name } => {
+                if let Some(u) = self.repl.units.get(&name) {
+                    serde_json::Value::String(u.source.clone())
+                } else if let Some(rec) = self.app_registry.get(&name) {
+                    serde_json::Value::String(rec.source.clone())
+                } else {
                     ok = false;
-                    serde_json::json!({ "error": format!("app `{name}` not found") })
+                    serde_json::json!({ "error": format!("unit or app `{name}` not found") })
                 }
-            },
+            }
             ShellBuiltin::AppRollback { name } => {
                 let res = self.rollback_live_app(&name).await;
                 ok = res["ok"].as_bool().unwrap_or(false);
@@ -3422,6 +4178,58 @@ impl HirselShell {
                     serde_json::json!({ "error": "usage: unit list|compile <name> [code]|run <name> [args...]|show <name>|rm <name>" })
                 }
             },
+            ShellBuiltin::Which { name } => {
+                let v = self.which_command(&name);
+                ok = v["ok"].as_bool().unwrap_or(false);
+                v
+            }
+            ShellBuiltin::Spawn { unit, args, target } => {
+                match instances::RenderTarget::parse(&target) {
+                    Some(rt) => {
+                        let v = self.spawn_instance(&unit, &args, rt).await;
+                        ok = v["ok"].as_bool().unwrap_or(false);
+                        v
+                    }
+                    None => {
+                        ok = false;
+                        serde_json::json!({
+                            "error": format!("invalid renderer `{target}` (use `flatland` or `figments`)")
+                        })
+                    }
+                }
+            }
+            ShellBuiltin::Instances => self.instances.to_summary_rows(),
+            ShellBuiltin::Send { id, event, value } => {
+                if id.is_empty() || event.is_empty() {
+                    ok = false;
+                    serde_json::json!({ "error": "usage: send <instance_id> <event> [value]" })
+                } else {
+                    let v = self.dispatch_instance_event(&id, &event, "", &value).await;
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+            }
+            ShellBuiltin::MoveInstance { id, target } => {
+                match instances::RenderTarget::parse(&target) {
+                    Some(rt) => {
+                        let v = self.move_instance(&id, rt).await;
+                        ok = v["ok"].as_bool().unwrap_or(false);
+                        v
+                    }
+                    None => {
+                        ok = false;
+                        serde_json::json!({
+                            "error": format!("usage: move <instance_id> flatland|figments (got `{target}`)")
+                        })
+                    }
+                }
+            }
+            ShellBuiltin::CloseInstance { id } => {
+                let v = self.close_instance(&id).await;
+                ok = v["ok"].as_bool().unwrap_or(false);
+                v
+            }
+            ShellBuiltin::Wm => self.wm_status_json(),
             ShellBuiltin::Ssh { sub, rest } => match sub.as_str() {
                 "status" | "info" => self
                     .ssh_state
@@ -4285,13 +5093,71 @@ impl HirselShell {
                     }
                     return;
                 }
+                // 2b. Click inside any Flatland `ui@1` instance interactive widget hitbox!
+                if let Some(hb) = self.ui_hitboxes.iter().rev().find(|h| h.contains(x, y)).cloned() {
+                    let id = hb.instance_id.clone();
+                    self.focused_instance = Some(id.clone());
+                    match hb.kind {
+                        flatland_ui::UiHitKind::Button { action } => {
+                            let val = self
+                                .instances
+                                .get(&id)
+                                .and_then(|inst| inst.input_drafts.values().next().cloned())
+                                .unwrap_or_default();
+                            let _ = self.dispatch_instance_event(&id, &action, "", &val).await;
+                        }
+                        flatland_ui::UiHitKind::Input { field, action } => {
+                            if let Some(inst) = self.instances.get_mut(&id) {
+                                inst.focused_field = Some(field);
+                                inst.focused_action = Some(action);
+                            }
+                            let _ = self.apply_scene().await;
+                        }
+                        flatland_ui::UiHitKind::Toggle { action, next_checked } => {
+                            let val = if next_checked { "true" } else { "false" };
+                            let _ = self.dispatch_instance_event(&id, &action, "", val).await;
+                        }
+                        flatland_ui::UiHitKind::Slider { action, min, max } => {
+                            let ratio = ((x - hb.x as f32) / (hb.w.max(1) as f32)).clamp(0.0, 1.0);
+                            let v = min + ((max - min) as f32 * ratio).round() as u64;
+                            let _ = self.dispatch_instance_event(&id, &action, "", &v.to_string()).await;
+                        }
+                        flatland_ui::UiHitKind::MoveToFigments => {
+                            let _ = self.move_instance(&id, instances::RenderTarget::Figments).await;
+                        }
+                        flatland_ui::UiHitKind::CloseInstance => {
+                            let _ = self.close_instance(&id).await;
+                        }
+                    }
+                    return;
+                }
+                // 2c. Click anywhere inside a Flatland `ui@1` pane focuses it
+                if let Some(ref wl) = self.wm_last_layout {
+                    if let Some((pid, _)) = wl.panes.iter().find(|(_, r)| {
+                        x >= r.x as f32
+                            && x < (r.x + r.w) as f32
+                            && y >= r.y as f32
+                            && y < (r.y + r.h) as f32
+                    }) {
+                        self.focused_instance = Some(pid.clone());
+                        let _ = self.apply_scene().await;
+                        return;
+                    }
+                }
                 // 3. Click inside System Shell (`vm_dev`) pane focuses it for interactive typing
-                if let Some(ref r) = plan.layout.vm_dev {
+                let vm_dev_rect = self
+                    .wm_last_layout
+                    .as_ref()
+                    .and_then(|l| l.vm_dev)
+                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
+                    .or_else(|| plan.layout.vm_dev.clone());
+                if let Some(ref r) = vm_dev_rect {
                     if x >= r.x as f32
                         && x <= (r.x + r.w) as f32
                         && y >= r.y as f32
                         && y <= (r.y + r.h) as f32
                     {
+                        self.focused_instance = None;
                         let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
                             cmd: "FOCUS vm_dev".into(),
                             reply: None,
@@ -4300,12 +5166,19 @@ impl HirselShell {
                     }
                 }
                 // 4. Click inside Activity Manager pane focuses it AND selects the clicked process row!
-                if let Some(ref r) = plan.layout.activity {
+                let act_rect = self
+                    .wm_last_layout
+                    .as_ref()
+                    .and_then(|l| l.activity)
+                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
+                    .or_else(|| plan.layout.activity.clone());
+                if let Some(ref r) = act_rect {
                     if x >= r.x as f32
                         && x <= (r.x + r.w) as f32
                         && y >= r.y as f32
                         && y <= (r.y + r.h) as f32
                     {
+                        self.focused_instance = None;
                         let ry = y - r.y as f32;
                         if ry >= 132.0 {
                             let row_idx = ((ry - 132.0) / 22.0) as usize;
@@ -4330,6 +5203,15 @@ impl HirselShell {
                 if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
                     if self.sas_secret_input.len() < 128 {
                         self.sas_secret_input.push(ch);
+                        let _ = self.apply_scene().await;
+                    }
+                } else if let Some(ref inst_id) = self.focused_instance.clone()
+                    && let Some(inst) = self.instances.get_mut(inst_id)
+                    && let Some(field) = inst.focused_field.clone()
+                {
+                    let draft = inst.input_drafts.entry(field).or_default();
+                    if draft.len() < 512 {
+                        draft.push(ch);
                         let _ = self.apply_scene().await;
                     }
                 } else if self.wm.latest.focused == "vm_dev" && self.shell_state.input.len() < 160 {
@@ -4363,6 +5245,14 @@ impl HirselShell {
                 if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
                     self.sas_secret_input.pop();
                     let _ = self.apply_scene().await;
+                } else if let Some(ref inst_id) = self.focused_instance.clone()
+                    && let Some(inst) = self.instances.get_mut(inst_id)
+                    && let Some(field) = inst.focused_field.clone()
+                {
+                    if let Some(draft) = inst.input_drafts.get_mut(&field) {
+                        draft.pop();
+                        let _ = self.apply_scene().await;
+                    }
                 } else if self.wm.latest.focused == "vm_dev" {
                     self.shell_state.input.pop();
                     if self.dev_attached {
@@ -4388,6 +5278,13 @@ impl HirselShell {
                         }
                     }
                     let _ = self.apply_scene().await;
+                } else if let Some(ref inst_id) = self.focused_instance.clone()
+                    && let Some(inst) = self.instances.get(inst_id).cloned()
+                    && let Some(field) = inst.focused_field.clone()
+                {
+                    let val = inst.input_drafts.get(&field).cloned().unwrap_or_default();
+                    let action = inst.focused_action.as_deref().unwrap_or("submit");
+                    let _ = self.dispatch_instance_event(inst_id, action, &field, &val).await;
                 } else if self.wm.latest.focused == "vm_dev" && !self.shell_state.input.trim().is_empty() {
                     let cmd = std::mem::take(&mut self.shell_state.input);
                     let _ = self.exec_shell_cmd(&cmd).await;
@@ -4545,6 +5442,33 @@ impl HirselShell {
             ShellMsg::UnitDrop { name, reply } => {
                 let res = self.drop_hirsel_unit(&name).await;
                 let _ = reply.send(res);
+            }
+            ShellMsg::InstancesList { reply } => {
+                let _ = reply.send(self.instances.to_json_list());
+            }
+            ShellMsg::InstanceSpawn { unit, args, target, reply } => {
+                let rt = instances::RenderTarget::parse(&target)
+                    .unwrap_or(instances::RenderTarget::Flatland);
+                let res = self.spawn_instance(&unit, &args, rt).await;
+                let _ = reply.send(res);
+            }
+            ShellMsg::InstanceEvent { id, event, field, value, reply } => {
+                let res = self.dispatch_instance_event(&id, &event, &field, &value).await;
+                let _ = reply.send(res);
+            }
+            ShellMsg::InstanceMove { id, target, reply } => {
+                let res = match instances::RenderTarget::parse(&target) {
+                    Some(rt) => self.move_instance(&id, rt).await,
+                    None => serde_json::json!({ "ok": false, "error": "invalid target (use flatland or figments)" }),
+                };
+                let _ = reply.send(res);
+            }
+            ShellMsg::InstanceClose { id, reply } => {
+                let res = self.close_instance(&id).await;
+                let _ = reply.send(res);
+            }
+            ShellMsg::Which { name, reply } => {
+                let _ = reply.send(self.which_command(&name));
             }
             ShellMsg::SshStatus { reply } => {
                 let v = self
@@ -4985,12 +5909,42 @@ async fn handle_http_conn(
     diag: Arc<Mutex<Vec<String>>>,
     web_apps: Arc<Mutex<HashMap<String, String>>>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; 16384];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    let mut raw_req = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        raw_req.extend_from_slice(&tmp[..n]);
+        if header_end.is_none()
+            && let Some(pos) = raw_req.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let hdr_str = String::from_utf8_lossy(&raw_req[..pos]);
+            for line in hdr_str.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0).min(256 * 1024);
+                }
+            }
+        }
+        if let Some(hend) = header_end {
+            if raw_req.len() >= hend + content_len {
+                break;
+            }
+        }
+        if raw_req.len() >= 262144 {
+            break;
+        }
+    }
+    if raw_req.is_empty() {
         return Ok(());
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&raw_req);
     let mut lines = req.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -5313,6 +6267,113 @@ async fn handle_http_conn(
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
             }
         }
+        ("GET", "/_hirsel/instances") => {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::InstancesList { reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"[]"#.into()),
+            }
+        }
+        ("POST", "/_hirsel/instances/spawn") => {
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let unit = parsed
+                .as_ref()
+                .and_then(|v| v["unit"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = parsed
+                .as_ref()
+                .and_then(|v| v["args"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let target = parsed
+                .as_ref()
+                .and_then(|v| v["target"].as_str())
+                .unwrap_or("flatland")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::InstanceSpawn { unit, args, target, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/instances/") && p.ends_with("/event") => {
+            let id = p
+                .trim_start_matches("/_hirsel/instances/")
+                .trim_end_matches("/event")
+                .replace("%23", "#")
+                .replace("%20", " ");
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let event = parsed
+                .as_ref()
+                .and_then(|v| v["event"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let field = parsed
+                .as_ref()
+                .and_then(|v| v["field"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let value = parsed
+                .as_ref()
+                .and_then(|v| v["value"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::InstanceEvent { id, event, field, value, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/instances/") && p.ends_with("/move") => {
+            let id = p
+                .trim_start_matches("/_hirsel/instances/")
+                .trim_end_matches("/move")
+                .replace("%23", "#")
+                .replace("%20", " ");
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let target = parsed
+                .as_ref()
+                .and_then(|v| v["target"].as_str())
+                .unwrap_or("flatland")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::InstanceMove { id, target, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/instances/") && p.ends_with("/close") => {
+            let id = p
+                .trim_start_matches("/_hirsel/instances/")
+                .trim_end_matches("/close")
+                .replace("%23", "#")
+                .replace("%20", " ");
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::InstanceClose { id, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("GET", p) if p.starts_with("/_hirsel/which/") => {
+            let name = p
+                .trim_start_matches("/_hirsel/which/")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::Which { name, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
         ("GET", "/_hirsel/tree") => {
             let (otx, orx) = oneshot::channel();
             let _ = tx.unbounded_send(ShellMsg::GetOsTree { reply: otx });
@@ -5566,6 +6627,28 @@ async fn handle_http_conn(
                 Ok(js) => ("200 OK", "application/javascript; charset=utf-8", js),
                 Err(_) => ("404 Not Found", "text/plain", "missing figments-canvas.js".to_string()),
             }
+        }
+        ("GET", "/assets/hirsel-ui.js") => (
+            "200 OK",
+            "application/javascript; charset=utf-8",
+            web_content::HIRSEL_UI_JS.to_string(),
+        ),
+        ("GET", p) if p.starts_with("/app-ui/") => {
+            let id = p
+                .trim_start_matches("/app-ui/")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .replace("%23", "#")
+                .replace("%20", " ");
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::GetTheme { reply: otx });
+            let theme = orx.await.unwrap_or_else(|_| "darkroom".to_string());
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                web_content::render_standalone_instance_html(&id, &theme),
+            )
         }
         ("GET", "/assets/themes.css") => {
             match std::fs::read_to_string("/pkg/data/figments/themes.css") {

@@ -1,0 +1,407 @@
+// Hirsel-OS Unified Renderer-Agnostic UI Framework (`ui@1`).
+//
+// Bundled directly inside the OS-resident Hirsel compiler/evaluator (`bin/hirsel-eval`)
+// alongside `os@1`. Every Hirsel application — including system apps (`wm`, `browser`,
+// `activity`, `figments`) and user REPL Units (`counter`, `mon`, etc.) — builds a pure
+// declarative `UiNode` tree and handles typed `UiEvent`s using `ui@1`.
+//
+// The exact same `UiNode` tree renders identically on:
+//   - Flatland native compositor (`flatland_ui.rs`)
+//   - Browser / Figments DOM (`hirsel-ui.js`)
+//   - Headless / SSH inspection (`send <id> <event>`)
+
+fn emit_line(mut ctx: os.OsCtx, line: String) waits {
+    let mut payload = string.from(line)
+    string.push(mut payload, "\n")
+    let _ = stdout.write(ctx.out, payload)
+}
+
+pub fn u64_str(n: u64) -> String {
+    let mut s = string.new()
+    string.push_u64(mut s, n)
+    take s
+}
+
+fn state_key(key: String) -> String {
+    let mut k = string.from("state_")
+    string.push(mut k, key)
+    take k
+}
+
+// ── Instance, Event, and Per-Instance Persisted State ─────────────────────────
+
+pub fn instance_id(ctx: os.OsCtx) -> String { os.field(ctx, "ui_instance_id") }
+pub fn renderer(ctx: os.OsCtx) -> String { os.field(ctx, "ui_renderer") }
+pub fn event(ctx: os.OsCtx) -> String { os.field(ctx, "ui_event") }
+pub fn event_field(ctx: os.OsCtx) -> String { os.field(ctx, "ui_event_field") }
+pub fn event_value(ctx: os.OsCtx) -> String { os.field(ctx, "ui_event_value") }
+pub fn width(ctx: os.OsCtx) -> u64 { os.field_u64(ctx, "ui_w") }
+pub fn height(ctx: os.OsCtx) -> u64 { os.field_u64(ctx, "ui_h") }
+
+pub fn has_state(ctx: os.OsCtx, key: String) -> bool {
+    let v = os.field(ctx, state_key(key))
+    string.byte_len(v) > 0u64
+}
+
+pub fn state_str(ctx: os.OsCtx, key: String, fallback: String) -> String {
+    let v = os.field(ctx, state_key(key))
+    if string.byte_len(v) > 0u64 { take v } else { string.from(fallback) }
+}
+
+pub fn state_u64(ctx: os.OsCtx, key: String, fallback: u64) -> u64 {
+    let v = os.field(ctx, state_key(key))
+    if string.byte_len(v) > 0u64 {
+        os.field_u64(ctx, state_key(key))
+    } else {
+        fallback
+    }
+}
+
+pub fn state_bool(ctx: os.OsCtx, key: String, fallback: bool) -> bool {
+    let v = os.field(ctx, state_key(key))
+    if string.byte_len(v) > 0u64 {
+        v == "true" || v == "1"
+    } else {
+        fallback
+    }
+}
+
+pub fn set_str(mut ctx: os.OsCtx, key: String, val: String) waits {
+    let mut line = string.from("@HIRSEL_STATE {\"k\":\"")
+    string.push(mut line, os.json_escape(key))
+    string.push(mut line, "\",\"v\":\"")
+    string.push(mut line, os.json_escape(val))
+    string.push(mut line, "\"}")
+    emit_line(mut ctx, take line)
+}
+
+pub fn set_u64(mut ctx: os.OsCtx, key: String, val: u64) waits {
+    let mut line = string.from("@HIRSEL_STATE {\"k\":\"")
+    string.push(mut line, os.json_escape(key))
+    string.push(mut line, "\",\"v\":")
+    string.push_u64(mut line, val)
+    string.push(mut line, "}")
+    emit_line(mut ctx, take line)
+}
+
+pub fn set_bool(mut ctx: os.OsCtx, key: String, val: bool) waits {
+    let mut line = string.from("@HIRSEL_STATE {\"k\":\"")
+    string.push(mut line, os.json_escape(key))
+    string.push(mut line, "\",\"v\":")
+    string.push(mut line, if val { "true" } else { "false" })
+    string.push(mut line, "}")
+    emit_line(mut ctx, take line)
+}
+
+// ── Child List Helpers ────────────────────────────────────────────────────────
+
+pub fn list() -> List[String] {
+    let xs: List[String] = list.new()
+    take xs
+}
+
+pub fn push(mut xs: List[String], item: String) {
+    list.push(mut xs, string.from(item))
+}
+
+fn join_json_array(items: List[String]) -> String {
+    let mut out = string.from("[")
+    let n = list.len(items)
+    let mut i = 0u64
+    while i < n {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, items[i])
+        i += 1u64
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+fn join_str_array(items: List[String]) -> String {
+    let mut out = string.from("[")
+    let n = list.len(items)
+    let mut i = 0u64
+    while i < n {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"")
+        string.push(mut out, os.json_escape(items[i]))
+        string.push(mut out, "\"")
+        i += 1u64
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+// ── Declarative UiNode Primitives ─────────────────────────────────────────────
+
+pub fn text(content: String, style: String) -> String {
+    let mut out = string.from("{\"t\":\"text\",\"text\":\"")
+    string.push(mut out, os.json_escape(content))
+    string.push(mut out, "\",\"style\":\"")
+    string.push(mut out, os.json_escape(style))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn mono(content: String) -> String {
+    text(content, "mono")
+}
+
+pub fn badge(label: String, tone: String) -> String {
+    let mut out = string.from("{\"t\":\"badge\",\"label\":\"")
+    string.push(mut out, os.json_escape(label))
+    string.push(mut out, "\",\"tone\":\"")
+    string.push(mut out, os.json_escape(tone))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn meter(label: String, pct: u64, tone: String) -> String {
+    let clamped = if pct > 100u64 { 100u64 } else { pct }
+    let mut out = string.from("{\"t\":\"meter\",\"label\":\"")
+    string.push(mut out, os.json_escape(label))
+    string.push(mut out, "\",\"pct\":")
+    string.push_u64(mut out, clamped)
+    string.push(mut out, ",\"tone\":\"")
+    string.push(mut out, os.json_escape(tone))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn divider() -> String {
+    string.from("{\"t\":\"divider\"}")
+}
+
+pub fn spacer() -> String {
+    string.from("{\"t\":\"spacer\"}")
+}
+
+pub fn button(label: String, action: String, tone: String) -> String {
+    let mut out = string.from("{\"t\":\"button\",\"label\":\"")
+    string.push(mut out, os.json_escape(label))
+    string.push(mut out, "\",\"action\":\"")
+    string.push(mut out, os.json_escape(action))
+    string.push(mut out, "\",\"tone\":\"")
+    string.push(mut out, os.json_escape(tone))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn input(field: String, value: String, placeholder: String, action: String) -> String {
+    let mut out = string.from("{\"t\":\"input\",\"field\":\"")
+    string.push(mut out, os.json_escape(field))
+    string.push(mut out, "\",\"value\":\"")
+    string.push(mut out, os.json_escape(value))
+    string.push(mut out, "\",\"placeholder\":\"")
+    string.push(mut out, os.json_escape(placeholder))
+    string.push(mut out, "\",\"action\":\"")
+    string.push(mut out, os.json_escape(action))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn toggle(label: String, checked: bool, action: String) -> String {
+    let mut out = string.from("{\"t\":\"toggle\",\"label\":\"")
+    string.push(mut out, os.json_escape(label))
+    string.push(mut out, "\",\"checked\":")
+    string.push(mut out, if checked { "true" } else { "false" })
+    string.push(mut out, ",\"action\":\"")
+    string.push(mut out, os.json_escape(action))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn slider(label: String, min_v: u64, max_v: u64, value: u64, action: String) -> String {
+    let mut out = string.from("{\"t\":\"slider\",\"label\":\"")
+    string.push(mut out, os.json_escape(label))
+    string.push(mut out, "\",\"min\":")
+    string.push_u64(mut out, min_v)
+    string.push(mut out, ",\"max\":")
+    string.push_u64(mut out, max_v)
+    string.push(mut out, ",\"value\":")
+    string.push_u64(mut out, value)
+    string.push(mut out, ",\"action\":\"")
+    string.push(mut out, os.json_escape(action))
+    string.push(mut out, "\"}")
+    take out
+}
+
+/// Embed a live foreign surface (e.g. `kind = "browser"` for an isolated Chromium Frame).
+pub fn surface(kind: String, id: String, url: String) -> String {
+    let mut out = string.from("{\"t\":\"surface\",\"kind\":\"")
+    string.push(mut out, os.json_escape(kind))
+    string.push(mut out, "\",\"id\":\"")
+    string.push(mut out, os.json_escape(id))
+    string.push(mut out, "\",\"url\":\"")
+    string.push(mut out, os.json_escape(url))
+    string.push(mut out, "\"}")
+    take out
+}
+
+/// Mount another live Hirsel Unit instance inside this UI tree.
+pub fn mount(id: String) -> String {
+    let mut out = string.from("{\"t\":\"mount\",\"id\":\"")
+    string.push(mut out, os.json_escape(id))
+    string.push(mut out, "\"}")
+    take out
+}
+
+pub fn row(cells: List[String]) -> String {
+    join_str_array(cells)
+}
+
+pub fn table(headers: List[String], rows: List[String]) -> String {
+    let mut out = string.from("{\"t\":\"table\",\"headers\":")
+    string.push(mut out, join_str_array(headers))
+    string.push(mut out, ",\"rows\":")
+    string.push(mut out, join_json_array(rows))
+    string.push(mut out, "}")
+    take out
+}
+
+// ── Layout & Container Nodes ──────────────────────────────────────────────────
+
+pub fn vstack(gap: u64, children: List[String]) -> String {
+    let mut out = string.from("{\"t\":\"vstack\",\"gap\":")
+    string.push_u64(mut out, gap)
+    string.push(mut out, ",\"children\":")
+    string.push(mut out, join_json_array(children))
+    string.push(mut out, "}")
+    take out
+}
+
+pub fn vstack2(gap: u64, a: String, b: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    vstack(gap, take xs)
+}
+
+pub fn vstack3(gap: u64, a: String, b: String, c: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    list.push(mut xs, string.from(c))
+    vstack(gap, take xs)
+}
+
+pub fn vstack4(gap: u64, a: String, b: String, c: String, d: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    list.push(mut xs, string.from(c))
+    list.push(mut xs, string.from(d))
+    vstack(gap, take xs)
+}
+
+pub fn hstack(gap: u64, children: List[String]) -> String {
+    let mut out = string.from("{\"t\":\"hstack\",\"gap\":")
+    string.push_u64(mut out, gap)
+    string.push(mut out, ",\"children\":")
+    string.push(mut out, join_json_array(children))
+    string.push(mut out, "}")
+    take out
+}
+
+pub fn hstack2(gap: u64, a: String, b: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    hstack(gap, take xs)
+}
+
+pub fn hstack3(gap: u64, a: String, b: String, c: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    list.push(mut xs, string.from(c))
+    hstack(gap, take xs)
+}
+
+pub fn hstack4(gap: u64, a: String, b: String, c: String, d: String) -> String {
+    let mut xs: List[String] = list.new()
+    list.push(mut xs, string.from(a))
+    list.push(mut xs, string.from(b))
+    list.push(mut xs, string.from(c))
+    list.push(mut xs, string.from(d))
+    hstack(gap, take xs)
+}
+
+pub fn scroll(children: List[String]) -> String {
+    let mut out = string.from("{\"t\":\"scroll\",\"children\":")
+    string.push(mut out, join_json_array(children))
+    string.push(mut out, "}")
+    take out
+}
+
+pub fn box_node(tone: String, pad: u64, child: String) -> String {
+    let mut out = string.from("{\"t\":\"box\",\"tone\":\"")
+    string.push(mut out, os.json_escape(tone))
+    string.push(mut out, "\",\"pad\":")
+    string.push_u64(mut out, pad)
+    string.push(mut out, ",\"child\":")
+    string.push(mut out, child)
+    string.push(mut out, "}")
+    take out
+}
+
+pub fn card(title: String, tone: String, child: String) -> String {
+    let mut out = string.from("{\"t\":\"card\",\"title\":\"")
+    string.push(mut out, os.json_escape(title))
+    string.push(mut out, "\",\"tone\":\"")
+    string.push(mut out, os.json_escape(tone))
+    string.push(mut out, "\",\"child\":")
+    string.push(mut out, child)
+    string.push(mut out, "}")
+    take out
+}
+
+// ── Emit Rendered UI Tree & Instance Control Ops ──────────────────────────────
+
+pub fn render(mut ctx: os.OsCtx, node: String) waits {
+    let mut line = string.from("@HIRSEL_UI ")
+    string.push(mut line, node)
+    emit_line(mut ctx, take line)
+}
+
+pub fn spawn_unit(mut ctx: os.OsCtx, unit: String, args: String, target: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"instance_spawn\",\"unit\":\"")
+    string.push(mut line, os.json_escape(unit))
+    string.push(mut line, "\",\"args\":\"")
+    string.push(mut line, os.json_escape(args))
+    string.push(mut line, "\",\"target\":\"")
+    string.push(mut line, os.json_escape(target))
+    string.push(mut line, "\"}")
+    emit_line(mut ctx, take line)
+}
+
+pub fn close_instance(mut ctx: os.OsCtx, id: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"instance_close\",\"id\":\"")
+    string.push(mut line, os.json_escape(id))
+    string.push(mut line, "\"}")
+    emit_line(mut ctx, take line)
+}
+
+pub fn move_instance(mut ctx: os.OsCtx, id: String, target: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"instance_move\",\"id\":\"")
+    string.push(mut line, os.json_escape(id))
+    string.push(mut line, "\",\"target\":\"")
+    string.push(mut line, os.json_escape(target))
+    string.push(mut line, "\"}")
+    emit_line(mut ctx, take line)
+}
+
+pub fn send_event(mut ctx: os.OsCtx, id: String, ev: String, val: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"instance_event\",\"id\":\"")
+    string.push(mut line, os.json_escape(id))
+    string.push(mut line, "\",\"event\":\"")
+    string.push(mut line, os.json_escape(ev))
+    string.push(mut line, "\",\"value\":\"")
+    string.push(mut line, os.json_escape(val))
+    string.push(mut line, "\"}")
+    emit_line(mut ctx, take line)
+}

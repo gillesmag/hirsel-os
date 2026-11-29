@@ -76,6 +76,13 @@ pub enum ShellBuiltin {
     Repl { line: Option<String> },
     Units,
     Unit { sub: String, name: String, rest: String },
+    Which { name: String },
+    Spawn { unit: String, args: String, target: String },
+    Instances,
+    Send { id: String, event: String, value: String },
+    MoveInstance { id: String, target: String },
+    CloseInstance { id: String },
+    Wm,
     Ssh { sub: String, rest: String },
     Echo { text: String },
     Unknown { name: String, args: Vec<String> },
@@ -613,6 +620,47 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             let rest = if toks.len() > 3 { toks[3..].join(" ") } else { String::new() };
             ShellBuiltin::Unit { sub, name, rest }
         }
+        "which" | "type" => ShellBuiltin::Which {
+            name: toks.get(1).cloned().unwrap_or_default(),
+        },
+        "spawn" | "open" => {
+            let unit = toks.get(1).cloned().unwrap_or_default();
+            let mut target = "flatland".to_string();
+            let mut arg_parts: Vec<String> = Vec::new();
+            let mut i = 2usize;
+            while i < toks.len() {
+                if toks[i] == "--in" || toks[i] == "--renderer" || toks[i] == "-t" {
+                    if let Some(t) = toks.get(i + 1) {
+                        target = t.clone();
+                        i += 2;
+                        continue;
+                    }
+                }
+                arg_parts.push(toks[i].clone());
+                i += 1;
+            }
+            ShellBuiltin::Spawn {
+                unit,
+                args: arg_parts.join(" "),
+                target,
+            }
+        }
+        "instances" | "inst" | "panes" => ShellBuiltin::Instances,
+        "send" => {
+            let id = toks.get(1).cloned().unwrap_or_default();
+            let event = toks.get(2).cloned().unwrap_or_default();
+            let value = if toks.len() > 3 { toks[3..].join(" ") } else { String::new() };
+            ShellBuiltin::Send { id, event, value }
+        }
+        "move" => {
+            let id = toks.get(1).cloned().unwrap_or_default();
+            let target = toks.get(2).cloned().unwrap_or_default();
+            ShellBuiltin::MoveInstance { id, target }
+        }
+        "close" => ShellBuiltin::CloseInstance {
+            id: toks.get(1).cloned().unwrap_or_default(),
+        },
+        "wm" => ShellBuiltin::Wm,
         "ssh" => {
             let sub = toks.get(1).cloned().unwrap_or_else(|| "status".to_string());
             let rest = if toks.len() > 2 { toks[2..].join(" ") } else { String::new() };
@@ -1083,21 +1131,38 @@ pub fn format_table_width(val: &Value, force_json: bool, cols_width: usize) -> S
     }
 }
 
+pub fn is_shell_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "help" | "?" | "clear" | "cls" | "defs" | "aliases" | "def" | "undef" | "history"
+            | "ps" | "procs" | "tasks" | "mem" | "memory" | "free" | "cpu" | "cpus"
+            | "fs" | "ls" | "cat" | "net" | "network" | "rooms" | "room" | "theme"
+            | "scale" | "board" | "cards" | "tree" | "apps" | "windows" | "run"
+            | "source" | "src" | "rollback" | "audit" | "egress" | "sys" | "system" | "uname"
+            | "hirsel" | "eval" | "js" | "agent" | "vm" | "acp" | "ask"
+            | "repl" | "hirsel-repl" | "units" | "unit" | "which" | "type"
+            | "spawn" | "open" | "instances" | "inst" | "panes" | "send" | "move" | "close"
+            | "wm" | "ssh" | "echo"
+    )
+}
+
 pub fn help_value() -> Value {
     json!([
+        {"cmd": "spawn <unit> [args] [--in flatland|figments]", "desc": "Spawn a live ui@1 instance (counter, mon, browser, activity, ...)"},
+        {"cmd": "instances | send <id> <ev> [val] | move <id> <target> | close <id>", "desc": "Inspect, control, move between renderers, or close live instances"},
+        {"cmd": "wm | source wm | :paste wm", "desc": "Inspect or hot-swap the live Hirsel Window Manager (with invariant guard)"},
+        {"cmd": "which <name>", "desc": "Show exact provenance (alias, builtin, or /data/units/<name>.hirsel) & shadowing"},
         {"cmd": "ps | mem | cpu", "desc": "Real Zircon processes, kernel RAM, per-CPU load"},
         {"cmd": "fs ls|cat|write|rm <path>", "desc": "Inspect or edit Fxfs /data files"},
         {"cmd": "tree | apps | board", "desc": "Inspect live OS visual tree, live apps, Figments board"},
-        {"cmd": "hirsel <code> | eval <code>", "desc": "Compile & run real Hirsel against typed os@1 library"},
-        {"cmd": "repl | units | unit <sub...>", "desc": "Interactive Hirsel REPL & 0ms runnable shell units"},
+        {"cmd": "hirsel <code> | eval <code>", "desc": "Compile & run real Hirsel against typed os@1 + ui@1 libraries"},
+        {"cmd": "repl | :paste [unit] | units | unit <sub...>", "desc": "Interactive Hirsel REPL & 0ms runnable shell units"},
         {"cmd": "ssh [status|key|passwd]", "desc": "Native SSH-2.0 server (:2222) & Ed25519 authorized_keys"},
-        {"cmd": "source <app> | run <app> | rollback <app>", "desc": "Inspect, execute, or roll back live Hirsel app code"},
-        {"cmd": "def <name> = <pipeline>", "desc": "Define persistent custom shell command (/data/shell.json)"},
-        {"cmd": "undef <name> | defs", "desc": "Remove or list custom commands"},
+        {"cmd": "source <name> | run <name> | rollback <name>", "desc": "Inspect, execute, or roll back live Hirsel app/unit code"},
+        {"cmd": "def <name> = <pipeline> | undef <name> | defs", "desc": "Define, remove, or list persistent shell aliases"},
         {"cmd": "rooms [name] | scale [pct]", "desc": "Inspect or switch OS room theme / UI scale"},
         {"cmd": "net | egress | audit | sys", "desc": "Network, FIDL egress_gw, audit log, OS info"},
-        {"cmd": "js <code> | agent <goal>", "desc": "Eval in hirsel-js@1 or run hirsel-agent"},
-        {"cmd": "vm <cmd>", "desc": "Run command inside x64 Linux 6.1.102 vm-dev"},
+        {"cmd": "js <code> | agent <goal> | vm <cmd>", "desc": "Eval in hirsel-js@1, run hirsel-agent, or x64 Linux vm-dev"},
         {"cmd": "| where|sort|select|first|count|json", "desc": "Structured pipeline operators"}
     ])
 }
