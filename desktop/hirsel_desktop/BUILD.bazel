@@ -225,7 +225,7 @@ fuchsia_product_configuration(
                 "enabled": True,
             },
             "ui": {
-                "display_composition": True,
+                "display_composition": False,
                 "enabled": True,
                 "supported_input_devices": [
                     "button",
