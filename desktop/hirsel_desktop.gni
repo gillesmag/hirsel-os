@@ -8,3 +8,8 @@ fxfs_blob = true
 # fallback (the Rust port hardcodes MSI-X and fails on Apple Silicon HVF where PCI MSI-X
 # is unavailable).
 virtio_gpu_display_flavor = "cpp"
+
+# Boot directly via Fuchsia's native C++ Gigaboot rather than chainloading the prebuilt
+# Android GBL Rust binary (which panics with UnificationError(InvalidInput) on older
+# bare-metal UEFI memory maps like Lenovo ThinkPad E330).
+gigaboot_gbl_efi_app = ""
