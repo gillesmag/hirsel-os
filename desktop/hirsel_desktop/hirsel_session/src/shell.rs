@@ -71,8 +71,11 @@ pub enum ShellBuiltin {
     Vm { cmd: String },
     Acp { sub: String, arg: String },
     Ask { tier: String, prompt: String },
+    Repl { line: Option<String> },
+    Units,
+    Unit { sub: String, name: String, rest: String },
     Echo { text: String },
-    Unknown { name: String },
+    Unknown { name: String, args: Vec<String> },
 }
 
 pub struct ParsedShellLine {
@@ -92,6 +95,8 @@ pub struct ShellState {
     pub last_value: Value,
     pub last_table: String,
     pub last_ok: bool,
+    pub repl_active: bool,
+    pub units_count: usize,
 }
 
 impl ShellState {
@@ -117,8 +122,10 @@ impl ShellState {
             last_value: json!(null),
             last_table: String::new(),
             last_ok: true,
+            repl_active: false,
+            units_count: 0,
         };
-        st.push_output("hirsel-sh 0.1 · structured OS shell (type `help`, `ps`, `mem`, `tree`, `def`)");
+        st.push_output("hirsel-sh 0.1 · structured OS shell (type `help`, `repl`, `units`, `ps`, `acp`)");
         st
     }
 
@@ -369,6 +376,25 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
             pipeline: Vec::new(),
         };
     }
+    if let Some(rest) = trimmed.strip_prefix("unit compile ").or_else(|| trimmed.strip_prefix("unit build ")) {
+        let mut sp = rest.trim().splitn(2, char::is_whitespace);
+        let name = sp.next().unwrap_or("").trim().to_string();
+        let code = sp.next().unwrap_or("").trim().to_string();
+        return ParsedShellLine {
+            raw: trimmed.to_string(),
+            expanded: trimmed.to_string(),
+            builtin: ShellBuiltin::Unit { sub: "compile".to_string(), name, rest: code },
+            pipeline: Vec::new(),
+        };
+    }
+    if let Some(rest) = trimmed.strip_prefix("repl ") {
+        return ParsedShellLine {
+            raw: trimmed.to_string(),
+            expanded: trimmed.to_string(),
+            builtin: ShellBuiltin::Repl { line: Some(rest.trim().to_string()) },
+            pipeline: Vec::new(),
+        };
+    }
 
     let expanded = expand_defs(trimmed, defs);
     let stages = split_pipeline(&expanded);
@@ -464,10 +490,21 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
                 }
             }
         }
+        "repl" | "hirsel-repl" => ShellBuiltin::Repl { line: None },
+        "units" => ShellBuiltin::Units,
+        "unit" => {
+            let sub = toks.get(1).cloned().unwrap_or_else(|| "list".to_string());
+            let name = toks.get(2).cloned().unwrap_or_default();
+            let rest = if toks.len() > 3 { toks[3..].join(" ") } else { String::new() };
+            ShellBuiltin::Unit { sub, name, rest }
+        }
         "echo" => ShellBuiltin::Echo {
             text: if toks.len() > 1 { toks[1..].join(" ") } else { String::new() },
         },
-        other => ShellBuiltin::Unknown { name: other.to_string() },
+        other => ShellBuiltin::Unknown {
+            name: other.to_string(),
+            args: if toks.len() > 1 { toks[1..].to_vec() } else { Vec::new() },
+        },
     };
 
     ParsedShellLine {

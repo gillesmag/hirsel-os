@@ -180,6 +180,7 @@ rustc_binary("hirsel_shell_bin") {
     "src/js_client.rs",
     "src/main.rs",
     "src/painter.rs",
+    "src/repl.rs",
     "src/script.rs",
     "src/shell.rs",
     "src/ui_fonts.rs",

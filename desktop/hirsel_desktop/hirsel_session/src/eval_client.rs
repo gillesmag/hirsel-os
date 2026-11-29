@@ -26,6 +26,10 @@ pub struct HirselEvalResult {
     #[serde(default)]
     pub ops: Vec<Value>,
     #[serde(default)]
+    pub json_out: Option<Value>,
+    #[serde(default)]
+    pub unit_meta: Option<Value>,
+    #[serde(default)]
     pub used_bytes: u64,
     #[serde(default)]
     pub compile_ms: u64,
@@ -146,6 +150,38 @@ impl EvalClient {
             "source": source,
             "stdin": stdin,
             "limit_bytes": limit_bytes,
+        }))
+        .await
+    }
+
+    pub async fn compile_unit(&mut self, name: &str, source: &str) -> Result<HirselEvalResult> {
+        self.call(json!({
+            "op": "compile_unit",
+            "name": name,
+            "source": source,
+        }))
+        .await
+    }
+
+    pub async fn run_unit(
+        &mut self,
+        name: &str,
+        stdin: &str,
+        limit_bytes: u64,
+    ) -> Result<HirselEvalResult> {
+        self.call(json!({
+            "op": "run_unit",
+            "name": name,
+            "stdin": stdin,
+            "limit_bytes": limit_bytes,
+        }))
+        .await
+    }
+
+    pub async fn drop_unit(&mut self, name: &str) -> Result<HirselEvalResult> {
+        self.call(json!({
+            "op": "drop_unit",
+            "name": name,
         }))
         .await
     }

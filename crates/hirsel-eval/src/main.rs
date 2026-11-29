@@ -1,10 +1,15 @@
-// hirsel-eval: OS-resident Hirsel Compiler, Type-Checker, and Bytecode/IR Evaluator.
+// hirsel-eval: OS-resident Hirsel Compiler, Type-Checker, Dynamic Unit Registry, and Evaluator.
 //
 // Runs inside an isolated zero-ambient Zircon Job spawned by `hirsel_shell`.
 // Preloads Hirsel's `core` + Hirsel-OS's `os` library ONCE at startup, caches their
-// checked declarations & lowered CoreIR bodies, and serves line-delimited JSON
-// `check` / `eval` requests over Stdin/Stdout with exact memory limits, step bounds,
-// and structured diagnostics.
+// checked declarations & lowered CoreIR bodies, and serves line-delimited JSON requests:
+//   - `check`        : type-check & ownership-check Hirsel code
+//   - `eval`         : compile + materialize + execute one-shot Hirsel code
+//   - `compile_unit` : dynamically compile Hirsel code into a materialized runnable CoreIR `Unit`
+//                      cached in memory under `name` for 0ms-compile repeated execution!
+//   - `run_unit`     : execute a previously compiled runnable `Unit` with fresh OS stdin/args
+//   - `list_units`   : list all dynamically compiled runnable units in memory
+//   - `drop_unit`    : unload a compiled unit by name
 
 use hirsel_core_eval::Outcome;
 use hirsel_core_front::{CoreCheck, Emitter, GenericTemplate, ModuleInput, Program};
@@ -31,6 +36,9 @@ include!(concat!(env!("OUT_DIR"), "/embedded_libs.rs"));
 struct EvalRequest {
     #[serde(default = "default_op")]
     op: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
     source: String,
     #[serde(default)]
     stdin: String,
@@ -54,9 +62,31 @@ struct EvalResponse {
     stderr: String,
     logs: Vec<String>,
     ops: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_out: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unit_meta: Option<Value>,
     used_bytes: u64,
     compile_ms: u64,
     run_ms: u64,
+}
+
+impl EvalResponse {
+    fn err(diagnostics: Vec<String>, compile_ms: u64) -> Self {
+        Self {
+            ok: false,
+            diagnostics,
+            stdout: String::new(),
+            stderr: String::new(),
+            logs: Vec::new(),
+            ops: Vec::new(),
+            json_out: None,
+            unit_meta: None,
+            used_bytes: 0,
+            compile_ms,
+            run_ms: 0,
+        }
+    }
 }
 
 struct LoweredDef {
@@ -71,6 +101,29 @@ struct CachedBase {
     base_defs: HashMap<DefPath, LoweredDef>,
     core_modules: usize,
     os_modules: usize,
+}
+
+struct CompiledUnit {
+    name: String,
+    joined: Module,
+    entry_fn: FuncId,
+    functions_count: usize,
+    compile_ms: u64,
+    rev: u64,
+    runs: u64,
+}
+
+impl CompiledUnit {
+    fn meta_json(&self) -> Value {
+        json!({
+            "name": self.name,
+            "rev": self.rev,
+            "functions": self.functions_count,
+            "compile_ms": self.compile_ms,
+            "runs": self.runs,
+            "engine": "hirsel-core-ir-unit",
+        })
+    }
 }
 
 fn current_target() -> Target {
@@ -161,7 +214,6 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
         ],
     };
     manifest.normalise(None);
-    // Keep corpus_sources in exact normalised manifest order!
     let mut ordered_sources = Vec::with_capacity(corpus_sources.len());
     for pkg in &manifest.packages {
         for s in &pkg.sources {
@@ -206,7 +258,7 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
         })
         .collect();
 
-    let program = Program::declare_resolved(&index, &modules, resolutions.clone());
+    let program = Program::declare_resolved(&index, &modules, resolutions);
     if !program.refusals.is_empty() {
         let errs: Vec<String> = program
             .refusals
@@ -257,8 +309,55 @@ fn load_base(os_file: &Path) -> Result<CachedBase, String> {
     })
 }
 
+fn is_top_level_decl_start(trimmed: &str) -> bool {
+    trimmed.starts_with("fn ")
+        || trimmed.starts_with("pub fn ")
+        || trimmed.starts_with("type ")
+        || trimmed.starts_with("pub type ")
+        || trimmed.starts_with("record ")
+        || trimmed.starts_with("pub record ")
+        || trimmed.starts_with("enum ")
+        || trimmed.starts_with("pub enum ")
+        || trimmed.starts_with("struct ")
+        || trimmed.starts_with("pub struct ")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("pub const ")
+}
+
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_str && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            break;
+        }
+        if esc {
+            esc = false;
+        } else if b == b'\\' && in_str {
+            esc = true;
+        } else if b == b'"' {
+            in_str = !in_str;
+        } else if !in_str {
+            if b == b'{' {
+                delta += 1;
+            } else if b == b'}' {
+                delta -= 1;
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
+/// Wraps top-level scripts into `pub fn main(input: Stdin, out: Stdout) waits`,
+/// automatically hoisting any top-level `fn`/`type`/`struct`/`enum`/`const` declarations
+/// outside `main` so REPL definitions and runnable Units can freely mix helper functions
+/// with executable OS statements!
 fn wrap_if_script(raw: &str) -> (String, usize) {
-    // If the user wrote a complete Hirsel module with `fn main(`, run it verbatim.
     let has_main = raw.lines().any(|l| {
         let t = l.trim_start();
         t.starts_with("pub fn main(") || t.starts_with("fn main(")
@@ -266,16 +365,49 @@ fn wrap_if_script(raw: &str) -> (String, usize) {
     if has_main {
         return (raw.to_string(), 0);
     }
-    let mut wrapped = String::with_capacity(raw.len() + 140);
+
+    let mut decl_lines = Vec::<&str>::new();
+    let mut stmt_lines = Vec::<&str>::new();
+    let mut in_decl = false;
+    let mut depth = 0i32;
+
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if !in_decl && is_top_level_decl_start(trimmed) {
+            in_decl = true;
+            depth = brace_delta(line);
+            decl_lines.push(line);
+            if depth <= 0 && (line.contains('}') || !line.contains('{')) {
+                in_decl = false;
+                depth = 0;
+            }
+        } else if in_decl {
+            depth += brace_delta(line);
+            decl_lines.push(line);
+            if depth <= 0 {
+                in_decl = false;
+                depth = 0;
+            }
+        } else {
+            stmt_lines.push(line);
+        }
+    }
+
+    let mut wrapped = String::with_capacity(raw.len() + 160);
+    for d in &decl_lines {
+        wrapped.push_str(d);
+        wrapped.push('\n');
+    }
+    let line_offset = decl_lines.len() + 2;
     wrapped.push_str("pub fn main(input: Stdin, out: Stdout) waits {\n");
     wrapped.push_str("    let mut ctx = os.open(input, out)\n");
-    for line in raw.lines() {
+    for s in &stmt_lines {
         wrapped.push_str("    ");
-        wrapped.push_str(line);
+        wrapped.push_str(s);
         wrapped.push('\n');
     }
     wrapped.push_str("}\n");
-    (wrapped, 2)
+    (wrapped, line_offset)
 }
 
 fn format_refusal(
@@ -302,9 +434,13 @@ fn format_refusal(
     format!("[{}] {}", r.rule, r.message)
 }
 
-fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
+fn compile_to_joined(
+    base: &CachedBase,
+    source: &str,
+    check_only: bool,
+) -> Result<(Option<(Module, FuncId, usize)>, u64), (Vec<String>, u64)> {
     let t0 = Instant::now();
-    let (source_text, line_offset) = wrap_if_script(&req.source);
+    let (source_text, line_offset) = wrap_if_script(source);
 
     let script_pkg = pkg_id("script");
     let script_src = ModuleSource {
@@ -339,7 +475,6 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
     let parsed = corpus.parse();
     let index = corpus.index(&parsed);
 
-    // Check syntax diagnostics on the script file first
     let mut diagnostics = Vec::new();
     if let Some(script_out) = parsed.files.last() {
         for err in &script_out.diagnostics {
@@ -351,17 +486,7 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
         }
     }
     if !diagnostics.is_empty() {
-        return EvalResponse {
-            ok: false,
-            diagnostics,
-            stdout: String::new(),
-            stderr: String::new(),
-            logs: Vec::new(),
-            ops: Vec::new(),
-            used_bytes: 0,
-            compile_ms: t0.elapsed().as_millis() as u64,
-            run_ms: 0,
-        };
+        return Err((diagnostics, t0.elapsed().as_millis() as u64));
     }
 
     let syntax_files: Vec<SyntaxFile> = parsed.files.into_iter().map(|p| p.syntax).collect();
@@ -403,7 +528,6 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
         }
     }
 
-    // Lower ONLY script functions (all 207 core + os functions are already cached in `base.base_defs`!)
     let mut script_defs: HashMap<DefPath, LoweredDef> = HashMap::new();
     for f in 0..program.fns.len() {
         if program.fns[f].path.0.package != script_pkg {
@@ -435,46 +559,17 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
     }
 
     if !diagnostics.is_empty() {
-        return EvalResponse {
-            ok: false,
-            diagnostics,
-            stdout: String::new(),
-            stderr: String::new(),
-            logs: Vec::new(),
-            ops: Vec::new(),
-            used_bytes: 0,
-            compile_ms: t0.elapsed().as_millis() as u64,
-            run_ms: 0,
-        };
+        return Err((diagnostics, t0.elapsed().as_millis() as u64));
     }
-
     if !script_defs.contains_key(&entry_path) {
-        return EvalResponse {
-            ok: false,
-            diagnostics: vec!["missing entry function `main`".to_string()],
-            stdout: String::new(),
-            stderr: String::new(),
-            logs: Vec::new(),
-            ops: Vec::new(),
-            used_bytes: 0,
-            compile_ms: t0.elapsed().as_millis() as u64,
-            run_ms: 0,
-        };
+        return Err((
+            vec!["missing entry function `main`".to_string()],
+            t0.elapsed().as_millis() as u64,
+        ));
     }
 
-    // If op == "check", type-check + ownership-check succeeded!
-    if req.op == "check" {
-        return EvalResponse {
-            ok: true,
-            diagnostics: Vec::new(),
-            stdout: String::new(),
-            stderr: String::new(),
-            logs: vec!["check OK".to_string()],
-            ops: Vec::new(),
-            used_bytes: 0,
-            compile_ms: t0.elapsed().as_millis() as u64,
-            run_ms: 0,
-        };
+    if check_only {
+        return Ok((None, t0.elapsed().as_millis() as u64));
     }
 
     // Materialize reachable closure starting from `script@1/main/main`
@@ -484,48 +579,22 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
     let mut queue = VecDeque::new();
     let mut seen = HashSet::new();
     let mut materialized_list: Vec<(Identity, Option<Module>, FuncId)> = Vec::new();
-    let mut order_ids: Vec<Identity> = Vec::new();
 
     queue.push_back(root.clone());
     seen.insert(root.clone());
 
     while let Some(ident) = queue.pop_front() {
-        let args = match resolver.arguments(&ident) {
-            Ok(a) => a,
-            Err(h) => {
-                return EvalResponse {
-                    ok: false,
-                    diagnostics: vec![format!("missing type closure {h:?} for {}", ident.definition)],
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    logs: Vec::new(),
-                    ops: Vec::new(),
-                    used_bytes: 0,
-                    compile_ms: t0.elapsed().as_millis() as u64,
-                    run_ms: 0,
-                };
-            }
-        };
+        let args = resolver
+            .arguments(&ident)
+            .map_err(|h| (vec![format!("missing type closure {h:?} for {}", ident.definition)], t0.elapsed().as_millis() as u64))?;
 
         let mat = if hirsel_core_front::is_glue(&ident.definition) {
             hirsel_core_materialize::materialize_glue(&ident, &args, target)
         } else {
             let def = script_defs
                 .get(&ident.definition)
-                .or_else(|| base.base_defs.get(&ident.definition));
-            let Some(def) = def else {
-                return EvalResponse {
-                    ok: false,
-                    diagnostics: vec![format!("missing lowered body for {}", ident.definition)],
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    logs: Vec::new(),
-                    ops: Vec::new(),
-                    used_bytes: 0,
-                    compile_ms: t0.elapsed().as_millis() as u64,
-                    run_ms: 0,
-                };
-            };
+                .or_else(|| base.base_defs.get(&ident.definition))
+                .ok_or_else(|| (vec![format!("missing lowered body for {}", ident.definition)], t0.elapsed().as_millis() as u64))?;
             let published = Published {
                 module: &def.module,
                 function: def.function,
@@ -534,30 +603,13 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
             hirsel_core_materialize::materialize(&published, &ident, &args, target)
         };
 
-        let mat = match mat {
-            Ok(m) => m,
-            Err(e) => {
-                return EvalResponse {
-                    ok: false,
-                    diagnostics: vec![format!("materialize {}: {e}", ident.definition)],
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    logs: Vec::new(),
-                    ops: Vec::new(),
-                    used_bytes: 0,
-                    compile_ms: t0.elapsed().as_millis() as u64,
-                    run_ms: 0,
-                };
-            }
-        };
-
+        let mat = mat.map_err(|e| (vec![format!("materialize {}: {e}", ident.definition)], t0.elapsed().as_millis() as u64))?;
         resolver.add(&mat.children);
         for child in &mat.children {
             if seen.insert(child.identity.clone()) {
                 queue.push_back(child.identity.clone());
             }
         }
-        order_ids.push(ident.clone());
         materialized_list.push((ident, mat.module, mat.function));
     }
 
@@ -580,37 +632,31 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
         })
         .collect();
 
-    let (joined, entry_fn) = match hirsel_core_materialize::join(&units, &root) {
-        Ok(res) => res,
-        Err(e) => {
-            return EvalResponse {
-                ok: false,
-                diagnostics: vec![format!("join IR failed: {e}")],
-                stdout: String::new(),
-                stderr: String::new(),
-                logs: Vec::new(),
-                ops: Vec::new(),
-                used_bytes: 0,
-                compile_ms: t0.elapsed().as_millis() as u64,
-                run_ms: 0,
-            };
-        }
-    };
+    let (joined, entry_fn) = hirsel_core_materialize::join(&units, &root)
+        .map_err(|e| (vec![format!("join IR failed: {e}")], t0.elapsed().as_millis() as u64))?;
+    let fn_count = joined.functions.len();
+    Ok((Some((joined, entry_fn, fn_count)), t0.elapsed().as_millis() as u64))
+}
 
-    let compile_ms = t0.elapsed().as_millis() as u64;
+fn execute_joined(
+    joined: &Module,
+    entry_fn: FuncId,
+    stdin: &str,
+    limit_bytes: u64,
+    compile_ms: u64,
+    unit_meta: Option<Value>,
+) -> EvalResponse {
     let t_run = Instant::now();
-
-    // Match exact parameter count of `entry_fn` (usually 2 for `(input: Stdin, out: Stdout)`, or 0)
     let sig_id = joined.functions[entry_fn.index()].signature;
     let param_count = joined.signatures[sig_id.index()].params.len();
     let call_args = vec![0u64; param_count];
 
     let report = hirsel_core_eval::run_stdio(
-        &joined,
+        joined,
         entry_fn,
         &call_args,
-        req.limit_bytes.clamp(65_536, 64 * 1024 * 1024),
-        req.stdin.as_bytes(),
+        limit_bytes.clamp(65_536, 64 * 1024 * 1024),
+        stdin.as_bytes(),
         None,
     );
     let run_ms = t_run.elapsed().as_millis() as u64;
@@ -620,6 +666,7 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
 
     let mut logs = Vec::new();
     let mut ops = Vec::new();
+    let mut json_rows = Vec::<Value>::new();
     for line in stdout_str.lines() {
         if let Some(msg) = line.strip_prefix("@HIRSEL_LOG ") {
             logs.push(msg.to_string());
@@ -627,10 +674,21 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
             if let Ok(v) = serde_json::from_str::<Value>(op_json) {
                 ops.push(v);
             }
+        } else if let Some(raw_j) = line.strip_prefix("@HIRSEL_JSON ") {
+            if let Ok(v) = serde_json::from_str::<Value>(raw_j) {
+                json_rows.push(v);
+            } else {
+                logs.push(raw_j.to_string());
+            }
         } else if !line.trim().is_empty() {
             logs.push(line.to_string());
         }
     }
+    let json_out = match json_rows.len() {
+        0 => None,
+        1 => Some(json_rows.remove(0)),
+        _ => Some(Value::Array(json_rows)),
+    };
 
     match report.outcome {
         Outcome::Returned(_) => EvalResponse {
@@ -640,6 +698,8 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
             stderr: stderr_str,
             logs,
             ops,
+            json_out,
+            unit_meta,
             used_bytes: report.used,
             compile_ms,
             run_ms,
@@ -650,7 +710,9 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
             stdout: stdout_str,
             stderr: stderr_str,
             logs,
-            ops: Vec::new(), // Transactional: discard ops on failure!
+            ops: Vec::new(),
+            json_out: None,
+            unit_meta,
             used_bytes: report.used,
             compile_ms,
             run_ms,
@@ -661,10 +723,137 @@ fn compile_and_maybe_run(base: &CachedBase, req: &EvalRequest) -> EvalResponse {
             stdout: stdout_str,
             stderr: stderr_str,
             logs,
-            ops: Vec::new(), // Transactional: discard ops on stop!
+            ops: Vec::new(),
+            json_out: None,
+            unit_meta,
             used_bytes: report.used,
             compile_ms,
             run_ms,
+        },
+    }
+}
+
+fn handle_request(
+    base: &CachedBase,
+    units: &mut HashMap<String, CompiledUnit>,
+    req: &EvalRequest,
+) -> EvalResponse {
+    match req.op.as_str() {
+        "check" => match compile_to_joined(base, &req.source, true) {
+            Ok((_, compile_ms)) => EvalResponse {
+                ok: true,
+                diagnostics: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                logs: vec!["check OK".to_string()],
+                ops: Vec::new(),
+                json_out: None,
+                unit_meta: None,
+                used_bytes: 0,
+                compile_ms,
+                run_ms: 0,
+            },
+            Err((diags, compile_ms)) => EvalResponse::err(diags, compile_ms),
+        },
+        "compile_unit" => {
+            let name = req.name.trim().to_string();
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return EvalResponse::err(
+                    vec!["invalid unit name (use [a-zA-Z0-9_-])".to_string()],
+                    0,
+                );
+            }
+            match compile_to_joined(base, &req.source, false) {
+                Ok((Some((joined, entry_fn, functions_count)), compile_ms)) => {
+                    let prev_rev = units.get(&name).map(|u| u.rev).unwrap_or(0);
+                    let unit = CompiledUnit {
+                        name: name.clone(),
+                        joined,
+                        entry_fn,
+                        functions_count,
+                        compile_ms,
+                        rev: prev_rev + 1,
+                        runs: 0,
+                    };
+                    let meta = unit.meta_json();
+                    units.insert(name.clone(), unit);
+                    EvalResponse {
+                        ok: true,
+                        diagnostics: Vec::new(),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        logs: vec![format!(
+                            "compiled runnable unit `{name}` (rev {}, {functions_count} IR fns, {compile_ms}ms)",
+                            prev_rev + 1
+                        )],
+                        ops: Vec::new(),
+                        json_out: None,
+                        unit_meta: Some(meta),
+                        used_bytes: 0,
+                        compile_ms,
+                        run_ms: 0,
+                    }
+                }
+                Ok((None, compile_ms)) => EvalResponse::err(vec!["internal: no joined unit".into()], compile_ms),
+                Err((diags, compile_ms)) => EvalResponse::err(diags, compile_ms),
+            }
+        }
+        "run_unit" => {
+            let name = req.name.trim();
+            let Some(unit) = units.get_mut(name) else {
+                return EvalResponse::err(vec![format!("compiled unit `{name}` not found")], 0);
+            };
+            unit.runs += 1;
+            let meta = unit.meta_json();
+            execute_joined(&unit.joined, unit.entry_fn, &req.stdin, req.limit_bytes, 0, Some(meta))
+        }
+        "list_units" => {
+            let mut list: Vec<Value> = units.values().map(CompiledUnit::meta_json).collect();
+            list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            EvalResponse {
+                ok: true,
+                diagnostics: Vec::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                logs: Vec::new(),
+                ops: Vec::new(),
+                json_out: Some(Value::Array(list)),
+                unit_meta: None,
+                used_bytes: 0,
+                compile_ms: 0,
+                run_ms: 0,
+            }
+        }
+        "drop_unit" => {
+            let removed = units.remove(req.name.trim()).is_some();
+            EvalResponse {
+                ok: removed,
+                diagnostics: if removed {
+                    Vec::new()
+                } else {
+                    vec![format!("unit `{}` not loaded", req.name.trim())]
+                },
+                stdout: String::new(),
+                stderr: String::new(),
+                logs: Vec::new(),
+                ops: Vec::new(),
+                json_out: None,
+                unit_meta: None,
+                used_bytes: 0,
+                compile_ms: 0,
+                run_ms: 0,
+            }
+        }
+        _ => match compile_to_joined(base, &req.source, false) {
+            Ok((Some((joined, entry_fn, _)), compile_ms)) => {
+                execute_joined(&joined, entry_fn, &req.stdin, req.limit_bytes, compile_ms, None)
+            }
+            Ok((None, compile_ms)) => EvalResponse::err(vec!["internal: no joined unit".into()], compile_ms),
+            Err((diags, compile_ms)) => EvalResponse::err(diags, compile_ms),
         },
     }
 }
@@ -709,10 +898,12 @@ fn main() {
         "core_modules": base.core_modules,
         "os_modules": base.os_modules,
         "cached_defs": base.base_defs.len(),
+        "dynamic_units": true,
     });
     println!("{banner}");
     let _ = io::stdout().flush();
 
+    let mut units: HashMap<String, CompiledUnit> = HashMap::new();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line_res in stdin.lock().lines() {
@@ -722,18 +913,8 @@ fn main() {
             continue;
         }
         let resp = match serde_json::from_str::<EvalRequest>(trimmed) {
-            Ok(req) => compile_and_maybe_run(&base, &req),
-            Err(e) => EvalResponse {
-                ok: false,
-                diagnostics: vec![format!("invalid request JSON: {e}")],
-                stdout: String::new(),
-                stderr: String::new(),
-                logs: Vec::new(),
-                ops: Vec::new(),
-                used_bytes: 0,
-                compile_ms: 0,
-                run_ms: 0,
-            },
+            Ok(req) => handle_request(&base, &mut units, &req),
+            Err(e) => EvalResponse::err(vec![format!("invalid request JSON: {e}")], 0),
         };
         if let Ok(json_line) = serde_json::to_string(&resp) {
             let _ = writeln!(stdout, "{json_line}");

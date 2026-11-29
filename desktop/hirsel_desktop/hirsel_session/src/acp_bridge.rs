@@ -267,6 +267,35 @@ pub fn mcp_tools_schema() -> Value {
                 },
                 "required": ["prompt"]
             }
+        },
+        {
+            "name": "os_unit_list",
+            "description": "List all dynamically compiled runnable Hirsel units available to run from hirsel-sh.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "os_unit_compile",
+            "description": "Dynamically compile Hirsel source code into a cached, Fxfs-persisted runnable CoreIR Unit that can be run directly from hirsel-sh with 0ms compile overhead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "source": { "type": "string" }
+                },
+                "required": ["name", "source"]
+            }
+        },
+        {
+            "name": "os_unit_run",
+            "description": "Execute a previously compiled runnable Hirsel Unit by name with optional arguments.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["name"]
+            }
         }
     ])
 }

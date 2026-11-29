@@ -926,6 +926,27 @@ pub const FIGMENTS_INDEX_HTML: &str = r#"<!doctype html>
         <pre id="acp-out">ACP Bus ready · ws://:7780/_hirsel/acp · MCP /_hirsel/mcp</pre>
       </div>
       <div class="panel">
+        <div class="panel-row">
+          <h3>Hirsel REPL &amp; Dynamic Runnable Units</h3>
+          <button class="btn sm" onclick="refreshUnits()">Refresh</button>
+        </div>
+        <div class="panel-row">
+          <input id="repl-in" placeholder="fn sq(x: u64) -> u64 { x * x } or :unit mytool" style="flex:1" />
+          <button class="btn primary sm" onclick="replEval()">Eval</button>
+        </div>
+        <div class="panel-row">
+          <input id="unit-name" placeholder="unit name (e.g. memcheck)" style="flex:1" />
+          <button class="btn sm" onclick="replSaveUnit()">Compile Unit</button>
+          <button class="btn sm" onclick="replClear()">Clear</button>
+        </div>
+        <div class="panel-row">
+          <select id="unit-select" style="flex:1"></select>
+          <input id="unit-args" placeholder="args…" style="width:90px" />
+          <button class="btn primary sm" onclick="runSelectedUnit()">Run (0ms)</button>
+        </div>
+        <pre id="repl-out">REPL ready · define `fn`s, `let`s, then Compile Unit to run from hirsel-sh.</pre>
+      </div>
+      <div class="panel">
         <h3>Run Hirsel Script (os@1 Library)</h3>
         <input id="script-in" value='os.print_u64(mut ctx, "RAM MiB", os.mem_used_mb(ctx)); os.wm_open(mut ctx, "activity")' />
         <div class="panel-row">
@@ -1009,6 +1030,7 @@ function toggleDrawer(force) {
     toggleSettings(false);
     refreshAppsList();
     refreshAcpProviders();
+    refreshUnits();
   }
 }
 
@@ -1684,6 +1706,48 @@ async function acpAsk() {
   document.getElementById('acp-out').textContent = 'Streaming from OS TokenBroker…';
   const r = await apiPost('/_hirsel/acp/complete', JSON.stringify({ caller: 'figments-drawer', tier: 'balanced', prompt }));
   document.getElementById('acp-out').textContent = JSON.stringify(await r.json(), null, 2);
+}
+async function refreshUnits() {
+  try {
+    const r = await fetch('/_hirsel/units');
+    const j = await r.json();
+    const list = j.units || [];
+    const sel = document.getElementById('unit-select');
+    sel.innerHTML = list.length
+      ? list.map((u) => `<option value="${escapeHtml(u.name)}">${escapeHtml(u.name)} (r${u.rev} · ${u.ir_fns} fns · ${u.runs} runs)</option>`).join('')
+      : '<option value="">(no compiled units yet)</option>';
+  } catch (e) {
+    document.getElementById('repl-out').textContent = 'Units error: ' + e;
+  }
+}
+async function replEval() {
+  const line = document.getElementById('repl-in').value.trim();
+  if (!line) return;
+  const r = await apiPost('/_hirsel/repl', JSON.stringify({ line }));
+  const j = await r.json();
+  document.getElementById('repl-out').textContent = JSON.stringify(j, null, 2);
+  if (j.ok) document.getElementById('repl-in').value = '';
+  refreshUnits();
+}
+async function replSaveUnit() {
+  const name = document.getElementById('unit-name').value.trim() || 'repl_unit';
+  const r = await apiPost('/_hirsel/repl', JSON.stringify({ line: ':unit ' + name }));
+  document.getElementById('repl-out').textContent = JSON.stringify(await r.json(), null, 2);
+  refreshUnits();
+}
+async function replClear() {
+  const r = await apiPost('/_hirsel/repl', JSON.stringify({ line: ':clear' }));
+  document.getElementById('repl-out').textContent = JSON.stringify(await r.json(), null, 2);
+}
+async function runSelectedUnit() {
+  const name = document.getElementById('unit-select').value;
+  if (!name) return;
+  const rawArgs = document.getElementById('unit-args').value.trim();
+  const args = rawArgs ? rawArgs.split(/\s+/) : [];
+  const r = await apiPost('/_hirsel/units/' + encodeURIComponent(name) + '/run', JSON.stringify({ args }));
+  document.getElementById('repl-out').textContent = JSON.stringify(await r.json(), null, 2);
+  refreshUnits();
+  pollState();
 }
 async function inspectTree() {
   const r = await fetch('/_hirsel/tree');

@@ -13,6 +13,7 @@ mod board_client;
 mod eval_client;
 mod js_client;
 mod painter;
+mod repl;
 mod script;
 mod shell;
 mod ui_fonts;
@@ -27,6 +28,7 @@ use anyhow::{Context, Result};
 use apps::{ActivityAlert, AppRegistry};
 use board_client::{BoardClient, BoardSnapshot};
 use eval_client::EvalClient;
+use repl::HirselReplState;
 use shell::{ShellBuiltin, ShellExecResponse, ShellState};
 use fidl::endpoints::{Proxy, create_proxy};
 use fidl_fuchsia_input as finput;
@@ -325,6 +327,30 @@ enum ShellMsg {
         request_json: String,
         reply: oneshot::Sender<serde_json::Value>,
     },
+    ReplGet {
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    ReplEval {
+        line: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    UnitsList {
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    UnitCompile {
+        name: String,
+        source: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    UnitRun {
+        name: String,
+        args: Vec<String>,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
+    UnitDrop {
+        name: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
     SetFigmentsUiTree {
         tree: serde_json::Value,
     },
@@ -390,8 +416,9 @@ struct HirselShell {
     activity_attached: bool,
     activity: ActivityMonitor,
 
-    // OS-resident Hirsel compiler/evaluator + Unified Live App Internals Registry
+    // OS-resident Hirsel compiler/evaluator + Interactive REPL + Unified Live App Internals Registry
     eval_client: Option<EvalClient>,
+    repl: HirselReplState,
     app_registry: AppRegistry,
     figments_ui_tree: serde_json::Value,
 
@@ -958,6 +985,7 @@ impl HirselShell {
             activity_attached: false,
             activity,
             eval_client,
+            repl: HirselReplState::load(),
             app_registry,
             figments_ui_tree: serde_json::json!({}),
             web_bar_transform,
@@ -1010,6 +1038,16 @@ impl HirselShell {
             let _ = shell.run_live_app("shell").await;
             let _ = shell.run_live_app("activity").await;
             let _ = shell.run_live_app("applet_monitor").await;
+            let saved_units: Vec<(String, String)> = shell
+                .repl
+                .units
+                .iter()
+                .map(|(n, r)| (n.clone(), r.source.clone()))
+                .collect();
+            for (uname, usrc) in saved_units {
+                let _ = shell.compile_hirsel_unit(&uname, &usrc).await;
+            }
+            shell.shell_state.units_count = shell.repl.units.len();
         }
 
         // First scene commit will flush as soon as OnNextFrameBegin delivers credits (immediately after initial present)
@@ -1688,8 +1726,11 @@ impl HirselShell {
                 k
             }
             "hirsel-eval" => {
-                let fresh = EvalClient::spawn().await?;
+                let mut fresh = EvalClient::spawn().await?;
                 let k = fresh.process().koid().map(|x| x.raw_koid()).unwrap_or(0);
+                for (uname, urec) in &self.repl.units {
+                    let _ = fresh.compile_unit(uname, &urec.source).await;
+                }
                 self.eval_client = Some(fresh);
                 k
             }
@@ -2439,6 +2480,22 @@ impl HirselShell {
                                 let raw = self.acp_broker.complete(&req_j).await.unwrap_or_default();
                                 serde_json::from_str(&raw).unwrap_or_default()
                             }
+                            "os_unit_list" => {
+                                serde_json::json!({ "units": self.repl.summary_rows() })
+                            }
+                            "os_unit_compile" => {
+                                let uname = args["name"].as_str().unwrap_or("");
+                                let usrc = args["source"].as_str().unwrap_or("");
+                                self.compile_hirsel_unit(uname, usrc).await
+                            }
+                            "os_unit_run" => {
+                                let uname = args["name"].as_str().unwrap_or("");
+                                let uargs: Vec<String> = args["args"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default();
+                                self.run_hirsel_unit(uname, &uargs).await
+                            }
                             other => serde_json::json!({ "ok": false, "error": format!("unknown MCP tool '{other}'") }),
                         };
                         Ok(serde_json::json!({
@@ -2460,10 +2517,259 @@ impl HirselShell {
         }
     }
 
+    fn build_stdin_with_args(&self, args: &[String]) -> String {
+        let (_, base_stdin) = self.build_tree_and_stdin();
+        let mut hdr = String::new();
+        hdr.push_str(&format!("args={}\n", args.join(" ")));
+        hdr.push_str(&format!("argc={}\n", args.len()));
+        for (i, a) in args.iter().enumerate() {
+            hdr.push_str(&format!("arg{i}={}\n", a.replace('\n', " ")));
+        }
+        hdr.push_str(&base_stdin);
+        hdr
+    }
+
+    async fn compile_hirsel_unit(&mut self, name: &str, source: &str) -> serde_json::Value {
+        if !self.wm.latest.capture_allowed {
+            return serde_json::json!({ "ok": false, "error": "blocked during SAS lockdown" });
+        }
+        let name = name.trim();
+        if !HirselReplState::is_valid_unit_name(name) {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("invalid unit name `{name}` (start with letter, use [a-zA-Z0-9_-])")
+            });
+        }
+        let Some(ev) = self.eval_client.as_mut() else {
+            return serde_json::json!({ "ok": false, "error": "hirsel-eval unavailable" });
+        };
+        match ev.compile_unit(name, source).await {
+            Ok(res) if res.ok => {
+                let rec = self.repl.record_compiled_unit(
+                    name,
+                    source.to_string(),
+                    res.unit_meta.as_ref(),
+                );
+                self.shell_state.units_count = self.repl.units.len();
+                self.audit_log.push(format!(
+                    "unit COMPILE {name} rev {} ({} IR fns, {}ms)",
+                    rec.rev, rec.functions, rec.compile_ms
+                ));
+                serde_json::json!({
+                    "ok": true,
+                    "unit": rec,
+                    "logs": res.logs,
+                    "compile_ms": res.compile_ms,
+                })
+            }
+            Ok(res) => serde_json::json!({
+                "ok": false,
+                "diagnostics": res.diagnostics,
+                "compile_ms": res.compile_ms,
+            }),
+            Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+        }
+    }
+
+    async fn run_hirsel_unit(&mut self, name: &str, args: &[String]) -> serde_json::Value {
+        let name = name.trim();
+        let _ = self.collect_activity().await;
+        let stdin = self.build_stdin_with_args(args);
+        let res = match self.eval_client.as_mut() {
+            Some(ev) => match ev.run_unit(name, &stdin, 16 * 1024 * 1024).await {
+                Ok(r) => r,
+                Err(e) => return serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+            },
+            None => return serde_json::json!({ "ok": false, "error": "hirsel-eval unavailable" }),
+        };
+        if let Some(u) = self.repl.units.get_mut(name) {
+            u.runs += 1;
+        }
+        let op_results = if res.ok && !res.ops.is_empty() {
+            self.apply_hirsel_ops(&res.ops, Some(name)).await
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({
+            "ok": res.ok,
+            "unit": name,
+            "args": args,
+            "diagnostics": res.diagnostics,
+            "logs": res.logs,
+            "json_out": res.json_out,
+            "ops_emitted": res.ops.len(),
+            "op_results": op_results,
+            "used_bytes": res.used_bytes,
+            "compile_ms": res.compile_ms,
+            "run_ms": res.run_ms,
+        })
+    }
+
+    async fn drop_hirsel_unit(&mut self, name: &str) -> serde_json::Value {
+        let name = name.trim();
+        if let Some(ev) = self.eval_client.as_mut() {
+            let _ = ev.drop_unit(name).await;
+        }
+        let removed = self.repl.remove_unit(name);
+        self.shell_state.units_count = self.repl.units.len();
+        serde_json::json!({ "ok": removed, "dropped": name })
+    }
+
+    async fn eval_repl_line(&mut self, raw_line: &str) -> serde_json::Value {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            return serde_json::json!({ "ok": true, "repl": self.repl.state_json() });
+        }
+        self.repl.history.push(line.to_string());
+
+        // Meta REPL commands (`:exit`, `:unit <name>`, `:save <name>`, `:run <name> ...`, `:units`, `:show`, `:clear`, `:undo`, `:drop <name>`, `:help`)
+        if line == ":exit" || line == ":q" || line == "exit" || line == "quit" {
+            self.repl.active = false;
+            self.shell_state.repl_active = false;
+            return serde_json::json!({ "ok": true, "mode": "shell", "note": "Exited Hirsel REPL -> hirsel-sh" });
+        }
+        if line == ":help" || line == ":?" {
+            return serde_json::json!({
+                "ok": true,
+                "commands": {
+                    "fn / struct / enum / type": "Define reusable Hirsel declarations in REPL session",
+                    "let x = ...": "Add persistent binding to REPL session",
+                    "<stmt>": "Evaluate immediately against live OS state (`os.*`)",
+                    ":unit <name> / :save <name>": "Compile current REPL session into a runnable shell Unit (0ms run!)",
+                    ":run <name> [args...]": "Run a compiled unit immediately",
+                    ":units": "List all dynamically compiled runnable units",
+                    ":show": "Show accumulated REPL Hirsel source",
+                    ":undo": "Pop last REPL binding/declaration",
+                    ":clear": "Reset REPL buffer",
+                    ":drop <name>": "Unload & delete a compiled unit",
+                    ":exit / :q": "Return to hirsel-sh prompt",
+                }
+            });
+        }
+        if line == ":show" {
+            return serde_json::json!({
+                "ok": true,
+                "decls": self.repl.decls.len(),
+                "stmts": self.repl.stmts.len(),
+                "source": self.repl.build_source(None, None),
+            });
+        }
+        if line == ":clear" {
+            self.repl.decls.clear();
+            self.repl.stmts.clear();
+            return serde_json::json!({ "ok": true, "cleared": true });
+        }
+        if line == ":undo" {
+            let popped = self
+                .repl
+                .stmts
+                .pop()
+                .or_else(|| self.repl.decls.pop());
+            return serde_json::json!({ "ok": popped.is_some(), "popped": popped });
+        }
+        if line == ":units" {
+            return serde_json::json!({ "ok": true, "units": self.repl.summary_rows() });
+        }
+        if let Some(rest) = line.strip_prefix(":unit ").or_else(|| line.strip_prefix(":save ")) {
+            let mut sp = rest.trim().splitn(2, char::is_whitespace);
+            let name = sp.next().unwrap_or("").trim().to_string();
+            let inline_code = sp.next().map(|s| s.trim()).unwrap_or("");
+            let src = if inline_code.is_empty() {
+                self.repl.snapshot_unit_source()
+            } else {
+                self.repl.build_source(None, Some(inline_code))
+            };
+            return self.compile_hirsel_unit(&name, &src).await;
+        }
+        if let Some(rest) = line.strip_prefix(":run ") {
+            let toks = shell::tokenize(rest);
+            let name = toks.first().cloned().unwrap_or_default();
+            let args = if toks.len() > 1 { toks[1..].to_vec() } else { Vec::new() };
+            return self.run_hirsel_unit(&name, &args).await;
+        }
+        if let Some(rest) = line.strip_prefix(":drop ") {
+            return self.drop_hirsel_unit(rest.trim()).await;
+        }
+
+        // Hirsel declaration (`fn`, `struct`, `enum`, `type`, `const`): type-check and commit to REPL decls!
+        if HirselReplState::is_declaration(line) {
+            let candidate = self.repl.build_source(Some(line), None);
+            let chk = self.run_hirsel(&candidate, true, None).await;
+            if chk["ok"].as_bool() == Some(true) {
+                self.repl.decls.push(line.to_string());
+                return serde_json::json!({
+                    "ok": true,
+                    "kind": "decl",
+                    "committed": line,
+                    "decls_count": self.repl.decls.len(),
+                    "compile_ms": chk["compile_ms"],
+                });
+            }
+            return chk;
+        }
+
+        // Hirsel `let` binding: compile & evaluate with buffer; commit on success!
+        if HirselReplState::is_binding(line) {
+            let candidate = self.repl.build_source(None, Some(line));
+            let res = self.run_hirsel(&candidate, false, None).await;
+            if res["ok"].as_bool() == Some(true) {
+                self.repl.stmts.push(line.to_string());
+                return serde_json::json!({
+                    "ok": true,
+                    "kind": "binding",
+                    "committed": line,
+                    "stmts_count": self.repl.stmts.len(),
+                    "logs": res["logs"],
+                    "compile_ms": res["compile_ms"],
+                    "run_ms": res["run_ms"],
+                });
+            }
+            return res;
+        }
+
+        // Executable statement: evaluate against live REPL context and remember in `stmts` if clean!
+        let candidate = self.repl.build_source(None, Some(line));
+        let res = self.run_hirsel(&candidate, false, None).await;
+        if res["ok"].as_bool() == Some(true) {
+            self.repl.stmts.push(line.to_string());
+        }
+        res
+    }
+
     async fn exec_shell_cmd(&mut self, raw: &str) -> ShellExecResponse {
         let trimmed = raw.trim();
         self.shell_state.record_history(trimmed);
-        self.shell_state.push_output(&format!("› {trimmed}"));
+        let prompt_prefix = if self.repl.active { "repl › " } else { "› " };
+        self.shell_state.push_output(&format!("{prompt_prefix}{trimmed}"));
+
+        // When interactive Hirsel REPL mode is active, route every typed line directly into the REPL!
+        if self.repl.active {
+            let val = self.eval_repl_line(trimmed).await;
+            let ok = val["ok"].as_bool().unwrap_or(false);
+            let table = shell::format_table(&val, false);
+            if !table.is_empty() {
+                if ok {
+                    self.shell_state.push_output(&table);
+                } else {
+                    self.shell_state.push_output(&format!("err: {table}"));
+                }
+            }
+            self.shell_state.last_command = trimmed.to_string();
+            self.shell_state.last_value = val.clone();
+            self.shell_state.last_table = table.clone();
+            self.shell_state.last_ok = ok;
+            if self.dev_attached {
+                let _ = self.apply_scene().await;
+            }
+            return ShellExecResponse {
+                ok,
+                command: trimmed.to_string(),
+                expanded: trimmed.to_string(),
+                value: val,
+                table,
+                defs_count: self.shell_state.defs.len(),
+            };
+        }
 
         let parsed = shell::parse_line(trimmed, &self.shell_state.defs);
         let mut ok = true;
@@ -2826,17 +3132,84 @@ impl HirselShell {
                     v
                 }
             }
+            ShellBuiltin::Repl { line } => match line {
+                None => {
+                    self.repl.active = true;
+                    self.shell_state.repl_active = true;
+                    serde_json::json!({
+                        "mode": "hirsel-repl",
+                        "decls": self.repl.decls.len(),
+                        "stmts": self.repl.stmts.len(),
+                        "units": self.repl.units.len(),
+                        "hint": "Define `fn`s & `let`s, then run `:unit <name>` to compile a 0ms runnable shell unit. `:exit` to leave."
+                    })
+                }
+                Some(code) => {
+                    let v = self.eval_repl_line(&code).await;
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+            },
+            ShellBuiltin::Units => serde_json::Value::Array(self.repl.summary_rows()),
+            ShellBuiltin::Unit { sub, name, rest } => match sub.as_str() {
+                "list" | "ls" => serde_json::Value::Array(self.repl.summary_rows()),
+                "compile" | "build" => {
+                    let src = if rest.trim().is_empty() {
+                        self.repl.snapshot_unit_source()
+                    } else {
+                        rest
+                    };
+                    let v = self.compile_hirsel_unit(&name, &src).await;
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+                "run" => {
+                    let uargs = shell::tokenize(&rest);
+                    let v = self.run_hirsel_unit(&name, &uargs).await;
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    if ok && !v["json_out"].is_null() {
+                        v["json_out"].clone()
+                    } else {
+                        v
+                    }
+                }
+                "show" | "src" => match self.repl.units.get(&name) {
+                    Some(u) => serde_json::to_value(u).unwrap_or_default(),
+                    None => {
+                        ok = false;
+                        serde_json::json!({ "error": format!("unit `{name}` not found") })
+                    }
+                },
+                "rm" | "drop" | "delete" => {
+                    let v = self.drop_hirsel_unit(&name).await;
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+                _ => {
+                    ok = false;
+                    serde_json::json!({ "error": "usage: unit list|compile <name> [code]|run <name> [args...]|show <name>|rm <name>" })
+                }
+            },
             ShellBuiltin::Echo { text } => serde_json::Value::String(text),
-            ShellBuiltin::Unknown { name } => {
-                // If `name` matches a live Hirsel app in `/data/apps/`, invoke it directly as a shell command!
-                if self.app_registry.get(&name).map(|a| a.editable).unwrap_or(false) {
+            ShellBuiltin::Unknown { name, args } => {
+                // 1. First check dynamically compiled runnable Hirsel Units (0ms compile execution + pipeable JSON output!)
+                if self.repl.units.contains_key(&name) {
+                    let res = self.run_hirsel_unit(&name, &args).await;
+                    ok = res["ok"].as_bool().unwrap_or(false);
+                    if ok && !res["json_out"].is_null() {
+                        res["json_out"].clone()
+                    } else {
+                        res
+                    }
+                // 2. Otherwise check live Hirsel apps in `/data/apps/`
+                } else if self.app_registry.get(&name).map(|a| a.editable).unwrap_or(false) {
                     let res = self.run_live_app(&name).await;
                     ok = res["ok"].as_bool().unwrap_or(false);
                     res
                 } else {
                     ok = false;
                     serde_json::json!({
-                        "error": format!("unknown command `{name}` (type `help`, `apps`, or `hirsel <code>`)")
+                        "error": format!("unknown command `{name}` (type `help`, `repl`, `units`, `apps`, or `hirsel <code>`)")
                     })
                 }
             }
@@ -3787,6 +4160,34 @@ impl HirselShell {
                 let res = self.handle_mcp_rpc(&request_json).await;
                 let _ = reply.send(res);
             }
+            ShellMsg::ReplGet { reply } => {
+                let _ = reply.send(self.repl.state_json());
+            }
+            ShellMsg::ReplEval { line, reply } => {
+                let res = self.eval_repl_line(&line).await;
+                if self.dev_attached {
+                    let _ = self.apply_scene().await;
+                }
+                let _ = reply.send(res);
+            }
+            ShellMsg::UnitsList { reply } => {
+                let _ = reply.send(serde_json::json!({ "units": self.repl.summary_rows() }));
+            }
+            ShellMsg::UnitCompile { name, source, reply } => {
+                let res = self.compile_hirsel_unit(&name, &source).await;
+                if self.dev_attached {
+                    let _ = self.apply_scene().await;
+                }
+                let _ = reply.send(res);
+            }
+            ShellMsg::UnitRun { name, args, reply } => {
+                let res = self.run_hirsel_unit(&name, &args).await;
+                let _ = reply.send(res);
+            }
+            ShellMsg::UnitDrop { name, reply } => {
+                let res = self.drop_hirsel_unit(&name).await;
+                let _ = reply.send(res);
+            }
             ShellMsg::SetFigmentsUiTree { tree } => {
                 self.figments_ui_tree = tree;
             }
@@ -4304,6 +4705,84 @@ async fn handle_http_conn(
             match orx.await {
                 Ok(v) => ("200 OK", "application/json", v.to_string()),
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"mcp"}"#.into()),
+            }
+        }
+        ("GET", "/_hirsel/repl") => {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::ReplGet { reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"repl"}"#.into()),
+            }
+        }
+        ("POST", "/_hirsel/repl") => {
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let line = parsed
+                .as_ref()
+                .and_then(|v| v["line"].as_str().or_else(|| v["code"].as_str()))
+                .unwrap_or(body)
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::ReplEval { line, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("GET", "/_hirsel/units") => {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::UnitsList { reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"units"}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/units/") && p.ends_with("/compile") => {
+            let name = p
+                .trim_start_matches("/_hirsel/units/")
+                .trim_end_matches("/compile")
+                .to_string();
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let source = parsed
+                .as_ref()
+                .and_then(|v| v["source"].as_str())
+                .unwrap_or(body)
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::UnitCompile { name, source, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/units/") && p.ends_with("/run") => {
+            let name = p
+                .trim_start_matches("/_hirsel/units/")
+                .trim_end_matches("/run")
+                .to_string();
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let args: Vec<String> = parsed
+                .as_ref()
+                .and_then(|v| v["args"].as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::UnitRun { name, args, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/units/") && p.ends_with("/delete") => {
+            let name = p
+                .trim_start_matches("/_hirsel/units/")
+                .trim_end_matches("/delete")
+                .to_string();
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::UnitDrop { name, reply: otx });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
             }
         }
         ("GET", "/_hirsel/tree") => {

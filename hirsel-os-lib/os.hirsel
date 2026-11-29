@@ -212,6 +212,22 @@ pub fn shell_defs_count(ctx: OsCtx) -> u64 { field_u64(ctx, "shell_defs_count") 
 pub fn capture_allowed(ctx: OsCtx) -> bool { field_bool(ctx, "capture_allowed") }
 pub fn sas_active(ctx: OsCtx) -> bool { field_bool(ctx, "sas_active") }
 
+// Shell invocation arguments passed to dynamically compiled runnable Units (`unit run` or `<name> arg0 arg1 ...`)
+pub fn args(ctx: OsCtx) -> String { field(ctx, "args") }
+pub fn argc(ctx: OsCtx) -> u64 { field_u64(ctx, "argc") }
+
+pub fn arg(ctx: OsCtx, idx: u64) -> String {
+    let mut key = string.from("arg")
+    string.push_u64(mut key, idx)
+    field(ctx, take key)
+}
+
+pub fn arg_u64(ctx: OsCtx, idx: u64) -> u64 {
+    let mut key = string.from("arg")
+    string.push_u64(mut key, idx)
+    field_u64(ctx, take key)
+}
+
 // ── Output, Live App Views, and Transactional OS Control Ops ──────────────────
 
 fn emit_raw(mut ctx: OsCtx, line: String) waits {
@@ -231,6 +247,14 @@ pub fn print_u64(mut ctx: OsCtx, label: String, n: u64) waits {
     string.push(mut line, label)
     string.push(mut line, ": ")
     string.push_u64(mut line, n)
+    emit_raw(mut ctx, take line)
+}
+
+// Emit structured JSON output from a runnable Unit so `hirsel-sh` can format it as a table
+// and pipe it into `| where`, `| sort`, `| select`, `| first`, `| count`, `| ai "..."`!
+pub fn emit_json(mut ctx: OsCtx, raw_json: String) waits {
+    let mut line = string.from("@HIRSEL_JSON ")
+    string.push(mut line, raw_json)
     emit_raw(mut ctx, take line)
 }
 

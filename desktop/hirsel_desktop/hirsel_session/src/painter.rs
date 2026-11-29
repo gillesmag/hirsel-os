@@ -749,12 +749,32 @@ pub fn paint_shell_pane(
     c.fill_rect(0, 0, c.width, hdr_h, pal.raised);
     c.fill_rect(0, hdr_h - 1, c.width, 1, pal.line);
 
-    let dot_col = if focused { pal.sap } else { pal.cobalt };
+    let dot_col = if shell.repl_active {
+        pal.cobalt
+    } else if focused {
+        pal.sap
+    } else {
+        pal.cobalt
+    };
     c.fill_circle(16.0, (hdr_h as f32) * 0.5, 3.5, dot_col);
-    c.draw_text_cy(&FONT_UI, 27, 0, hdr_h, 160, "System Shell", pal.ink);
+    c.draw_text_cy(
+        &FONT_UI,
+        27,
+        0,
+        hdr_h,
+        180,
+        if shell.repl_active { "Hirsel REPL" } else { "System Shell" },
+        pal.ink,
+    );
 
     let vm_tag = if vm_ready { "vm-dev ready" } else { std::env::consts::ARCH };
-    let meta = format!("hirsel-sh · {} defs · {vm_tag}", shell.defs.len());
+    let meta = if shell.repl_active {
+        format!("hirsel-repl · {} units · :unit <name> · :exit", shell.units_count)
+    } else if shell.units_count > 0 {
+        format!("hirsel-sh · {} defs · {} units · {vm_tag}", shell.defs.len(), shell.units_count)
+    } else {
+        format!("hirsel-sh · {} defs · {vm_tag}", shell.defs.len())
+    };
     let mw = FONT_MONO.measure_width(&meta) as usize;
     if c.width > mw + 120 {
         c.draw_text_cy(
@@ -808,7 +828,9 @@ pub fn paint_shell_pane(
         1.0,
         if focused { pal.sap } else { pal.line },
     );
-    let x_after = c.draw_text_cy(&FONT_MONO, 20, py, 28, 108, "hirsel-sh ›", pal.sap);
+    let prompt_label = if shell.repl_active { "hirsel-repl ›" } else { "hirsel-sh ›" };
+    let prompt_col = if shell.repl_active { pal.cobalt } else { pal.sap };
+    let x_after = c.draw_text_cy(&FONT_MONO, 20, py, 28, 128, prompt_label, prompt_col);
     let cursor = if focused { "_" } else { "" };
     let line = format!(" {}{cursor}", shell.input);
     c.draw_text_cy(&FONT_MONO, x_after + 2, py, 28, (12 + pw - 10) as i32, &line, pal.ink);
