@@ -492,6 +492,8 @@ struct HirselShell {
     browser_surfaces: HashMap<String, BrowserSurfaceFrame>,
     ui_hitboxes: Vec<flatland_ui::UiHitBox>,
     focused_instance: Option<String>,
+    fullscreen_window: Option<String>,
+    last_title_click: Option<(String, std::time::Instant, f32, f32)>,
     wm_last_layout: Option<instances::WmLayoutPlan>,
     wm_last_good_source: String,
 
@@ -1072,6 +1074,8 @@ impl HirselShell {
             browser_surfaces: HashMap::new(),
             ui_hitboxes: Vec::new(),
             focused_instance: None,
+            fullscreen_window: None,
+            last_title_click: None,
             wm_last_layout: None,
             wm_last_good_source: instances::BUILTIN_WM_HIRSEL.to_string(),
             web_bar_transform,
@@ -1488,6 +1492,34 @@ impl HirselShell {
         Ok(())
     }
 
+    /// Records a click on a window's title bar and toggles fullscreen if it's a double-click
+    /// (two clicks on the same window title within 450ms and 16px). Returns `true` if toggled.
+    fn handle_title_click(&mut self, window_id: &str, x: f32, y: f32) -> bool {
+        let now = std::time::Instant::now();
+        let is_dbl = self
+            .last_title_click
+            .as_ref()
+            .map(|(id, ts, lx, ly)| {
+                id == window_id
+                    && now.duration_since(*ts) <= std::time::Duration::from_millis(450)
+                    && (x - *lx).abs() <= 16.0
+                    && (y - *ly).abs() <= 16.0
+            })
+            .unwrap_or(false);
+        if is_dbl {
+            self.last_title_click = None;
+            if self.fullscreen_window.as_deref() == Some(window_id) {
+                self.fullscreen_window = None;
+            } else {
+                self.fullscreen_window = Some(window_id.to_string());
+            }
+            true
+        } else {
+            self.last_title_click = Some((window_id.to_string(), now, x, y));
+            false
+        }
+    }
+
     async fn apply_scene(&mut self) -> Result<()> {
         if self.present_credits == 0 {
             self.scene_dirty = true;
@@ -1499,7 +1531,7 @@ impl HirselShell {
         let sh = plan.h as u32;
 
         // Evaluate live-editable Hirsel `wm` unit for dynamic multi-window + Flatland instance layout!
-        let wm_layout = self.evaluate_wm_layout(&plan).await;
+        let mut wm_layout = self.evaluate_wm_layout(&plan).await;
         let mut dynamic_panes: Vec<(String, instances::LayoutRect)> = Vec::new();
         if let Some(ref wl) = wm_layout {
             if let Some(r) = wl.figments {
@@ -1515,6 +1547,45 @@ impl HirselShell {
                 plan.layout.web = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
             }
             dynamic_panes = wl.panes.clone();
+        }
+
+        // Apply fullscreen override if the user double-clicked a window's title bar (or toggled F11).
+        if let Some(ref fs_id) = self.fullscreen_window.clone() {
+            let still_open = match fs_id.as_str() {
+                "vm_dev" => plan.layout.vm_dev.is_some(),
+                "activity" => plan.layout.activity.is_some(),
+                "web_untrusted" => plan.layout.web.is_some(),
+                other => dynamic_panes.iter().any(|(id, _)| id == other),
+            };
+            if !still_open {
+                self.fullscreen_window = None;
+            } else {
+                let work_x = 10u64;
+                let work_y = (TOP_BAR_H as u64) + 10;
+                let work_w = (sw as u64).saturating_sub(20).max(64);
+                let work_h = (sh as u64).saturating_sub(work_y + 10).max(64);
+                let full_rj = RectJson { x: work_x, y: work_y, w: work_w, h: work_h };
+                let full_lr = instances::LayoutRect {
+                    x: work_x as i32,
+                    y: work_y as i32,
+                    w: work_w as i32,
+                    h: work_h as i32,
+                };
+                plan.layout.vm_dev = if fs_id == "vm_dev" { Some(full_rj.clone()) } else { None };
+                plan.layout.activity = if fs_id == "activity" { Some(full_rj.clone()) } else { None };
+                plan.layout.web = if fs_id == "web_untrusted" { Some(full_rj) } else { None };
+                dynamic_panes = if dynamic_panes.iter().any(|(id, _)| id == fs_id) {
+                    vec![(fs_id.clone(), full_lr)]
+                } else {
+                    Vec::new()
+                };
+                if let Some(ref mut wl) = wm_layout {
+                    wl.vm_dev = if fs_id == "vm_dev" { Some(full_lr) } else { None };
+                    wl.activity = if fs_id == "activity" { Some(full_lr) } else { None };
+                    wl.web = if fs_id == "web_untrusted" { Some(full_lr) } else { None };
+                    wl.panes = dynamic_panes.clone();
+                }
+            }
         }
         self.wm_last_layout = wm_layout;
 
@@ -1603,7 +1674,9 @@ impl HirselShell {
         }
 
         // Layer 1: Figments Chromium Viewport #1 (quiet stone hairline unfocused, room accent focused)
-        if let Some(ref mut fig) = self.figments_web {
+        if self.fullscreen_window.is_none()
+            && let Some(ref mut fig) = self.figments_web
+        {
             let r = &plan.layout.figments;
             let col = if plan.focused == "figments" {
                 painter::rgba_to_f(pal.cobalt)
@@ -4488,7 +4561,42 @@ impl HirselShell {
     async fn handle(&mut self, msg: ShellMsg) {
         match msg {
             ShellMsg::WmCommand { cmd, reply } => {
-                let is_toggle_room = cmd.trim() == "TOGGLE_ROOM";
+                let trimmed = cmd.trim();
+                if trimmed == "TOGGLE_FULLSCREEN" {
+                    let target = self.focused_instance.clone().or_else(|| {
+                        match self.wm.latest.focused.as_str() {
+                            "vm_dev" | "activity" | "web_untrusted" => {
+                                Some(self.wm.latest.focused.clone())
+                            }
+                            _ => None,
+                        }
+                    });
+                    if let Some(t) = target {
+                        if self.fullscreen_window.as_deref() == Some(t.as_str()) {
+                            self.fullscreen_window = None;
+                        } else {
+                            self.fullscreen_window = Some(t);
+                        }
+                    } else {
+                        self.fullscreen_window = None;
+                    }
+                    if let Err(e) = self.apply_scene().await {
+                        error!("apply_scene error: {e:?}");
+                    }
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Ok(self.wm.latest.clone()));
+                    }
+                    return;
+                }
+                if trimmed == "FOCUS figments"
+                    || trimmed == "SPLIT_RESET"
+                    || trimmed == "TOGGLE_DEV"
+                    || trimmed == "TOGGLE_ACTIVITY"
+                    || trimmed == "TOGGLE_WEB"
+                {
+                    self.fullscreen_window = None;
+                }
+                let is_toggle_room = trimmed == "TOGGLE_ROOM";
                 let res = self.wm.send(&cmd).await;
                 if let Ok(ref st) = res {
                     self.agent_conn_flag.store(st.agent_conn, Ordering::Relaxed);
@@ -5162,20 +5270,26 @@ impl HirselShell {
                     }
                     return;
                 }
-                // 2c. Click anywhere inside a Flatland `ui@1` pane focuses it
-                if let Some(ref wl) = self.wm_last_layout {
-                    if let Some((pid, _)) = wl.panes.iter().find(|(_, r)| {
+                // 2c. Click anywhere inside a Flatland `ui@1` pane focuses it (double-click 26px title bar toggles fullscreen)
+                if let Some(ref wl) = self.wm_last_layout.clone() {
+                    if let Some((pid, r)) = wl.panes.iter().find(|(_, r)| {
                         x >= r.x as f32
                             && x < (r.x + r.w) as f32
                             && y >= r.y as f32
                             && y < (r.y + r.h) as f32
                     }) {
                         self.focused_instance = Some(pid.clone());
+                        if (y - r.y as f32) < 26.0 {
+                            let _ = self.handle_title_click(pid, x, y);
+                        } else {
+                            self.last_title_click = None;
+                        }
                         let _ = self.apply_scene().await;
                         return;
                     }
                 }
                 // 3. Click inside System Shell (`vm_dev`) pane focuses it for interactive typing
+                //    (double-clicking its 32px title bar toggles fullscreen!)
                 let vm_dev_rect = self
                     .wm_last_layout
                     .as_ref()
@@ -5189,6 +5303,15 @@ impl HirselShell {
                         && y <= (r.y + r.h) as f32
                     {
                         self.focused_instance = None;
+                        let toggled_fs = if (y - r.y as f32) < 32.0 {
+                            self.handle_title_click("vm_dev", x, y)
+                        } else {
+                            self.last_title_click = None;
+                            false
+                        };
+                        if toggled_fs {
+                            let _ = self.apply_scene().await;
+                        }
                         let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
                             cmd: "FOCUS vm_dev".into(),
                             reply: None,
@@ -5197,6 +5320,7 @@ impl HirselShell {
                     }
                 }
                 // 4. Click inside Activity Manager pane focuses it AND selects the clicked process row!
+                //    (double-clicking its 32px title bar toggles fullscreen!)
                 let act_rect = self
                     .wm_last_layout
                     .as_ref()
@@ -5211,17 +5335,55 @@ impl HirselShell {
                     {
                         self.focused_instance = None;
                         let ry = y - r.y as f32;
-                        if ry >= 132.0 {
-                            let row_idx = ((ry - 132.0) / 22.0) as usize;
-                            self.activity.select_index(row_idx);
+                        if ry < 32.0 {
+                            let _ = self.handle_title_click("activity", x, y);
+                        } else {
+                            self.last_title_click = None;
+                            if ry >= 132.0 {
+                                let row_idx = ((ry - 132.0) / 22.0) as usize;
+                                self.activity.select_index(row_idx);
+                            }
                         }
                         let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
                             cmd: "FOCUS activity".into(),
                             reply: None,
                         });
                         let _ = self.apply_scene().await;
+                        return;
                     }
                 }
+                // 5. Click inside Isolated Web #2 (`web_untrusted`) 28px origin/title bar
+                //    focuses it and double-clicking toggles fullscreen!
+                let web_rect = self
+                    .wm_last_layout
+                    .as_ref()
+                    .and_then(|l| l.web)
+                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
+                    .or_else(|| plan.layout.web.clone());
+                if let Some(ref r) = web_rect {
+                    if x >= r.x as f32
+                        && x <= (r.x + r.w) as f32
+                        && y >= r.y as f32
+                        && y <= (r.y + r.h) as f32
+                    {
+                        self.focused_instance = None;
+                        let toggled_fs = if (y - r.y as f32) < WEB_BAR_H as f32 {
+                            self.handle_title_click("web_untrusted", x, y)
+                        } else {
+                            self.last_title_click = None;
+                            false
+                        };
+                        if toggled_fs {
+                            let _ = self.apply_scene().await;
+                        }
+                        let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                            cmd: "FOCUS web_untrusted".into(),
+                            reply: None,
+                        });
+                        return;
+                    }
+                }
+                self.last_title_click = None;
             }
             ShellMsg::SasCycleHost => {
                 if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
@@ -5774,6 +5936,13 @@ fn spawn_keyboard_listener(view_ref: fviews::ViewRef, tx: UnboundedSender<ShellM
                     Some(finput::Key::F8) => {
                         let _ = tx.unbounded_send(ShellMsg::WmCommand {
                             cmd: "REVOKE".into(),
+                            reply: None,
+                        });
+                        handled = finput3::KeyEventStatus::Handled;
+                    }
+                    Some(finput::Key::F11) => {
+                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                            cmd: "TOGGLE_FULLSCREEN".into(),
                             reply: None,
                         });
                         handled = finput3::KeyEventStatus::Handled;

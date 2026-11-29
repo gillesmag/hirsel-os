@@ -1944,9 +1944,38 @@ async function syncUiInstances() {
         head.appendChild(btnPop);
         head.appendChild(btnClose);
 
+        // Double-click title bar toggles fullscreen on floating Figments windows
+        head.addEventListener('dblclick', (e) => {
+          if (e.target.tagName === 'BUTTON') return;
+          e.preventDefault();
+          if (win.dataset.fs === '1') {
+            win.dataset.fs = '0';
+            const saved = _huiState.savedById && _huiState.savedById[inst.id];
+            if (saved) {
+              win.style.left = saved.left;
+              win.style.top = saved.top;
+              win.style.width = saved.width;
+              win.style.height = saved.height;
+            }
+          } else {
+            _huiState.savedById = _huiState.savedById || {};
+            _huiState.savedById[inst.id] = {
+              left: win.style.left,
+              top: win.style.top,
+              width: win.style.width,
+              height: win.style.height,
+            };
+            win.dataset.fs = '1';
+            win.style.left = '12px';
+            win.style.top = '58px';
+            win.style.width = 'calc(100% - 24px)';
+            win.style.height = 'calc(100% - 70px)';
+          }
+        });
+
         // Simple drag on title bar
         head.addEventListener('pointerdown', (e) => {
-          if (e.target.tagName === 'BUTTON') return;
+          if (e.target.tagName === 'BUTTON' || win.dataset.fs === '1') return;
           e.preventDefault();
           const startX = e.clientX, startY = e.clientY;
           const origL = parseInt(win.style.left || '60', 10);
