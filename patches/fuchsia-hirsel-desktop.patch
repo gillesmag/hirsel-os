@@ -229,6 +229,51 @@ index b4b0732d31b..c1ffd59cd4f 100644
      deps = ["//src/fonts/collections:small-open-fonts-collection"],
  )
  # LINT.ThenChange(BUILD.gn)
+diff --git a/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs b/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs
+index ff820c97529..fa9f3231b00 100644
+--- a/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs
++++ b/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs
+@@ -193,8 +193,11 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
+         }
+ 
+         builder.set_config_capability("fuchsia.virtcon.FontSize", Config::new_void())?;
+-        builder.set_config_capability("fuchsia.virtcon.KeepLogVisible", Config::new_void())?;
+-        builder.set_config_capability("fuchsia.virtcon.ShowLogo", Config::new_bool(true))?;
++        builder.set_config_capability(
++            "fuchsia.virtcon.KeepLogVisible",
++            Config::new_bool(enable_virtual_console),
++        )?;
++        builder.set_config_capability("fuchsia.virtcon.ShowLogo", Config::new_bool(false))?;
+         if let Some(keymap) = &virtcon_config.keymap {
+             builder.set_config_capability(
+                 "fuchsia.virtcon.KeyMap",
+@@ -212,7 +215,10 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
+             Config::new(ConfigValueType::Bool, rounded_corners.into()),
+         )?;
+ 
+-        builder.set_config_capability("fuchsia.virtcon.ScrollbackRows", Config::new_void())?;
++        builder.set_config_capability(
++            "fuchsia.virtcon.ScrollbackRows",
++            Config::new(ConfigValueType::Uint32, 8192u32.into()),
++        )?;
+ 
+         let fallback_horizontal_size_mm =
+             context.board_config.platform.graphics.display.fallback_horizontal_size_mm.unwrap_or(0);
+@@ -233,7 +239,13 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
+                 builder.platform_bundle("display_drivers_boot")?;
+             }
+             FeatureSetLevel::Utility | FeatureSetLevel::Standard => {
+-                builder.platform_bundle("display_drivers_base")?;
++                if enable_virtual_console {
++                    // Place display-coordinator in bootfs so virtcon renders live kernel and
++                    // driver logs immediately at early boot, even before Fxfs mounts.
++                    builder.platform_bundle("display_drivers_boot")?;
++                } else {
++                    builder.platform_bundle("display_drivers_base")?;
++                }
+             }
+         }
+ 
 diff --git a/src/security/policy/component_manager_policy_eng.json5 b/src/security/policy/component_manager_policy_eng.json5
 index 3af14dec218..e73f9916793 100644
 --- a/src/security/policy/component_manager_policy_eng.json5

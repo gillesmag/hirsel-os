@@ -131,6 +131,73 @@ fuchsia_product_configuration(
                     },
                 },
             },
+            "diagnostics": {
+                "additional_serial_log_components": [
+                    "/core/**",
+                ],
+                "component_log_initial_interests": [
+                    {
+                        "component": "fuchsia-boot:///xhci#meta/xhci.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///usb-bus#meta/usb-bus.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///usb-composite#meta/usb-composite.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///usb-mass-storage#meta/usb-mass-storage.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///ahci#meta/ahci.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///framebuffer-intel-display#meta/framebuffer-intel-display.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///intel-display#meta/intel-display.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-boot:///display-coordinator#meta/display-coordinator.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "/bootstrap/driver_manager",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "/bootstrap/fshost",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "/core/ui/scenic",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "/core/ui/scene_manager",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "/core/session-manager",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-pkg://fuchsia.com/hirsel_session#meta/hirsel_session.cm",
+                        "log_severity": "debug",
+                    },
+                    {
+                        "component": "fuchsia-pkg://fuchsia.com/hirsel_session#meta/hirsel_shell.cm",
+                        "log_severity": "debug",
+                    },
+                ],
+            },
             "driver_framework": {
                 "eager_drivers": [
                     "fuchsia-boot:///usb-composite#meta/usb-composite.cm",
