@@ -238,7 +238,7 @@ index da2d7a772a1..ca0914b2ea0 100644
      *current_zbi++ = {
          .paddr = efi_desc.PhysicalStart,
 diff --git a/src/firmware/gigaboot/cpp/main.cc b/src/firmware/gigaboot/cpp/main.cc
-index 07cecc79fe2..f1614f4d2ad 100644
+index 07cecc79fe2..70007fa5e76 100644
 --- a/src/firmware/gigaboot/cpp/main.cc
 +++ b/src/firmware/gigaboot/cpp/main.cc
 @@ -119,7 +119,7 @@ bool CheckFastbootKey() {
@@ -246,12 +246,12 @@ index 07cecc79fe2..f1614f4d2ad 100644
  // Main routine for gigaboot.
  int gigaboot_main() {
 -  printf("Gigaboot main\n");
-+  printf("Gigaboot main [HIRSEL-UEFI-REV-5]\n");
++  printf("Gigaboot main [HIRSEL-UEFI-REV-6]\n");
  
    auto is_secureboot_on = gigaboot::IsSecureBootOn();
    if (is_secureboot_on.is_error()) {
 diff --git a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
-index e9d4eea2302..4653b78db97 100644
+index e9d4eea2302..0d47e106113 100644
 --- a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 +++ b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 @@ -55,7 +55,7 @@ bool WriteToPartition(ZirconBootOps* ops, const char* part, size_t offset, size_
@@ -259,7 +259,7 @@ index e9d4eea2302..4653b78db97 100644
    // TODO(https://fxbug.dev/42159148): Implement the same relocation logic in zircon_boot
    // library and use it here to validate.
 -  printf("Booting zircon\n");
-+  printf("Booting zircon [HIRSEL-UEFI-REV-5]\n");
++  printf("Booting zircon [HIRSEL-UEFI-REV-6]\n");
  
    BootZbi::InputZbi input_zbi_view(
        zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi)));
@@ -483,6 +483,37 @@ index 88c26797b9a..f3d91a9fac4 100644
                  "fuchsia.kernel.Stats",
                  "fuchsia.kernel.VmexResource",
                  "fuchsia.power.button.Monitor",
+diff --git a/src/storage/fshost/src/matcher.rs b/src/storage/fshost/src/matcher.rs
+index c24137b1c94..e1bfba4d9e8 100644
+--- a/src/storage/fshost/src/matcher.rs
++++ b/src/storage/fshost/src/matcher.rs
+@@ -213,7 +213,7 @@ impl Matcher for FxblobMatcher {
+         "Fxblob"
+     }
+     async fn match_device(&self, device: &mut dyn Device) -> bool {
+-        if self.already_matched || device.is_removable().await {
++        if self.already_matched {
+             return false;
+         }
+         if self.ramdisk_required && !device.is_fshost_ramdisk() {
+@@ -312,7 +312,7 @@ impl Matcher for FvmMatcher {
+     }
+ 
+     async fn match_device(&self, device: &mut dyn Device) -> bool {
+-        if self.already_matched || device.is_removable().await {
++        if self.already_matched {
+             return false;
+         }
+         if self.ramdisk_required && !device.is_fshost_ramdisk() {
+@@ -364,7 +364,7 @@ impl Matcher for GptAllMatcher {
+     }
+ 
+     async fn match_device(&self, device: &mut dyn Device) -> bool {
+-        if device.is_fshost_ramdisk() || device.is_removable().await {
++        if device.is_fshost_ramdisk() {
+             return false;
+         }
+         device.content_format().await.ok() == Some(DiskFormat::Gpt)
 diff --git a/src/ui/input/drivers/virtio/cpp/input_mouse.cc b/src/ui/input/drivers/virtio/cpp/input_mouse.cc
 index 98f2a1df578..a5773691cbf 100644
 --- a/src/ui/input/drivers/virtio/cpp/input_mouse.cc
@@ -1076,7 +1107,7 @@ index 9604930445d..1bf89a37bd8 100644
      console_.Write(str);
    }
 diff --git a/zircon/kernel/phys/zbi-runtime/phys-main.cc b/zircon/kernel/phys/zbi-runtime/phys-main.cc
-index 1d536d96c5b..56b18cbad36 100644
+index 1d536d96c5b..6b83cbcd478 100644
 --- a/zircon/kernel/phys/zbi-runtime/phys-main.cc
 +++ b/zircon/kernel/phys/zbi-runtime/phys-main.cc
 @@ -4,9 +4,13 @@
@@ -1106,7 +1137,7 @@ index 1d536d96c5b..56b18cbad36 100644
 +      memcpy(&fb, wrapped_payload.get().data(), sizeof(fb));
 +      PhysFbConsoleInit(fb.base, fb.width, fb.height, fb.stride, fb.format);
 +      if (PhysFbConsoleActive()) {
-+        printf("=== HIRSEL PHYSBOOT [HIRSEL-UEFI-REV-5] base=%#" PRIx64
++        printf("=== HIRSEL PHYSBOOT [HIRSEL-UEFI-REV-6] base=%#" PRIx64
 +               " %ux%u stride=%u fmt=%u ===\n",
 +               fb.base, fb.width, fb.height, fb.stride, fb.format);
 +      }
@@ -1136,7 +1167,7 @@ index 1d536d96c5b..56b18cbad36 100644
    ZbiMain(zbi_ptr, early_zbi, ticks);
  }
 diff --git a/zircon/kernel/platform/debug_ffi.cc b/zircon/kernel/platform/debug_ffi.cc
-index f47aa287a5d..dc72ab88f27 100644
+index f47aa287a5d..9e90f1bd762 100644
 --- a/zircon/kernel/platform/debug_ffi.cc
 +++ b/zircon/kernel/platform/debug_ffi.cc
 @@ -21,9 +21,12 @@
@@ -1152,7 +1183,7 @@ index f47aa287a5d..dc72ab88f27 100644
  #include <platform/uart.h>
  
  extern "C" {
-@@ -283,13 +286,282 @@ bool ReadUartChar(uint8_t* out_c) {
+@@ -283,13 +286,293 @@ bool ReadUartChar(uint8_t* out_c) {
    return false;
  }
  
@@ -1398,6 +1429,17 @@ index f47aa287a5d..dc72ab88f27 100644
 +    if (sv.find("framebuffer-display: FIRST FRAME") != ktl::string_view::npos ||
 +        sv.find("vc: switching") != ktl::string_view::npos) {
 +      disabled.store(true, ktl::memory_order_relaxed);
++      return;
++    }
++    // Filter out high-volume boilerplate ONLY on the small early-FB screen so
++    // real driver/fshost/display/crash diagnostics stay visible on 640x480 LCDs.
++    if (sv.find("Found driver: ") != ktl::string_view::npos ||
++        sv.find("[console-launcher]") != ktl::string_view::npos ||
++        sv.find("{{{mmap:") != ktl::string_view::npos ||
++        sv.find("{{{module:") != ktl::string_view::npos ||
++        sv.find("userboot:") != ktl::string_view::npos ||
++        sv.find("INIT: cpu") != ktl::string_view::npos ||
++        sv.find("fake-battery") != ktl::string_view::npos) {
 +      return;
 +    }
 +    interrupt_saved_state_t irq_state = arch_interrupt_save();
