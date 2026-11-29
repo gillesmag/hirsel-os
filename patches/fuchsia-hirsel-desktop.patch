@@ -214,20 +214,63 @@ index 6adb0be768d..cbc33cecffc 100644
    req->pmt = ZX_HANDLE_INVALID;
  
 diff --git a/src/firmware/gigaboot/cpp/boot_zbi_items.cc b/src/firmware/gigaboot/cpp/boot_zbi_items.cc
-index da2d7a772a1..ca0914b2ea0 100644
+index da2d7a772a1..163bd06590a 100644
 --- a/src/firmware/gigaboot/cpp/boot_zbi_items.cc
 +++ b/src/firmware/gigaboot/cpp/boot_zbi_items.cc
-@@ -203,6 +203,9 @@ bool AddFramebufferIfSupported(zbi_header_t* image, size_t capacity) {
-       .stride = graphics_protocol.value()->Mode->Info->PixelsPerScanLine,
-       .format = GetZbiPixelFormat(graphics_protocol.value()->Mode->Info),
+@@ -196,13 +196,47 @@ bool AddFramebufferIfSupported(zbi_header_t* image, size_t capacity) {
+     return true;
+   }
+ 
++  efi_graphics_output_protocol* gop = graphics_protocol.value().get();
++  if (gop->Mode != nullptr && gop->QueryMode != nullptr && gop->SetMode != nullptr &&
++      gop->Mode->MaxMode > 1) {
++    uint32_t best_mode = gop->Mode->Mode;
++    uint64_t best_area = 0;
++    if (gop->Mode->Info != nullptr && GetZbiPixelFormat(gop->Mode->Info) != ZBI_PIXEL_FORMAT_NONE) {
++      best_area = static_cast<uint64_t>(gop->Mode->Info->HorizontalResolution) *
++                  gop->Mode->Info->VerticalResolution;
++    }
++    for (uint32_t m = 0; m < gop->Mode->MaxMode; ++m) {
++      size_t info_size = 0;
++      efi_graphics_output_mode_information* info = nullptr;
++      if (gop->QueryMode(gop, m, &info_size, &info) != EFI_SUCCESS || info == nullptr) {
++        continue;
++      }
++      const uint32_t w = info->HorizontalResolution;
++      const uint32_t h = info->VerticalResolution;
++      const uint32_t fmt = GetZbiPixelFormat(info);
++      const uint64_t area = static_cast<uint64_t>(w) * h;
++      if (fmt != ZBI_PIXEL_FORMAT_NONE && w <= 2560 && h <= 1600 && area > best_area) {
++        best_area = area;
++        best_mode = m;
++      }
++      gEfiSystemTable->BootServices->FreePool(info);
++    }
++    if (best_mode != gop->Mode->Mode) {
++      efi_status st = gop->SetMode(gop, best_mode);
++      printf("GOP SetMode(%u) -> %s\n", best_mode, st == EFI_SUCCESS ? "OK" : "ERR");
++    }
++  }
++
+   zbi_swfb_t framebuffer = {
+-      .base = graphics_protocol.value()->Mode->FrameBufferBase,
+-      .width = graphics_protocol.value()->Mode->Info->HorizontalResolution,
+-      .height = graphics_protocol.value()->Mode->Info->VerticalResolution,
+-      .stride = graphics_protocol.value()->Mode->Info->PixelsPerScanLine,
+-      .format = GetZbiPixelFormat(graphics_protocol.value()->Mode->Info),
++      .base = gop->Mode->FrameBufferBase,
++      .width = gop->Mode->Info->HorizontalResolution,
++      .height = gop->Mode->Info->VerticalResolution,
++      .stride = gop->Mode->Info->PixelsPerScanLine,
++      .format = GetZbiPixelFormat(gop->Mode->Info),
    };
-+  printf("Framebuffer: base=0x%lx %ux%u stride=%u fmt=%u\n",
++  printf("Framebuffer: base=0x%lx %ux%u stride=%u fmt=%u (mode %u/%u)\n",
 +         static_cast<unsigned long>(framebuffer.base), framebuffer.width, framebuffer.height,
-+         framebuffer.stride, framebuffer.format);
++         framebuffer.stride, framebuffer.format, gop->Mode->Mode, gop->Mode->MaxMode);
    if (zbi_result_t result = zbi_create_entry_with_payload(image, capacity, ZBI_TYPE_FRAMEBUFFER, 0,
                                                            0, &framebuffer, sizeof(framebuffer));
        result != ZBI_RESULT_OK) {
-@@ -477,6 +480,9 @@ zx::result<size_t> AddMemoryItems(void* zbi, size_t capacity, const ZbiContext*
+@@ -477,6 +511,9 @@ zx::result<size_t> AddMemoryItems(void* zbi, size_t capacity, const ZbiContext*
      if (current_zbi == zbi_mem.end()) {
        break;
      }
@@ -238,7 +281,7 @@ index da2d7a772a1..ca0914b2ea0 100644
      *current_zbi++ = {
          .paddr = efi_desc.PhysicalStart,
 diff --git a/src/firmware/gigaboot/cpp/main.cc b/src/firmware/gigaboot/cpp/main.cc
-index 07cecc79fe2..70007fa5e76 100644
+index 07cecc79fe2..b5af75ecc38 100644
 --- a/src/firmware/gigaboot/cpp/main.cc
 +++ b/src/firmware/gigaboot/cpp/main.cc
 @@ -119,7 +119,7 @@ bool CheckFastbootKey() {
@@ -246,12 +289,12 @@ index 07cecc79fe2..70007fa5e76 100644
  // Main routine for gigaboot.
  int gigaboot_main() {
 -  printf("Gigaboot main\n");
-+  printf("Gigaboot main [HIRSEL-UEFI-REV-6]\n");
++  printf("Gigaboot main [HIRSEL-UEFI-REV-7]\n");
  
    auto is_secureboot_on = gigaboot::IsSecureBootOn();
    if (is_secureboot_on.is_error()) {
 diff --git a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
-index e9d4eea2302..0d47e106113 100644
+index e9d4eea2302..90f1088ba9b 100644
 --- a/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 +++ b/src/firmware/gigaboot/cpp/zircon_boot_ops.cc
 @@ -55,7 +55,7 @@ bool WriteToPartition(ZirconBootOps* ops, const char* part, size_t offset, size_
@@ -259,7 +302,7 @@ index e9d4eea2302..0d47e106113 100644
    // TODO(https://fxbug.dev/42159148): Implement the same relocation logic in zircon_boot
    // library and use it here to validate.
 -  printf("Booting zircon\n");
-+  printf("Booting zircon [HIRSEL-UEFI-REV-6]\n");
++  printf("Booting zircon [HIRSEL-UEFI-REV-7]\n");
  
    BootZbi::InputZbi input_zbi_view(
        zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi)));
