@@ -351,6 +351,7 @@ pub fn set_zoom(mut ctx: OsCtx, pct: u64) waits { emit_op_u64(mut ctx, "set_zoom
 pub fn set_scale(mut ctx: OsCtx, pct: u64) waits { emit_op_u64(mut ctx, "set_scale", "pct", pct) }
 pub fn set_theme(mut ctx: OsCtx, room_name: String) waits { emit_op_str(mut ctx, "set_theme", "theme", room_name) }
 pub fn web_navigate(mut ctx: OsCtx, url: String) waits { emit_op_str(mut ctx, "web_navigate", "url", url) }
+pub fn web_html(mut ctx: OsCtx, html: String) waits { emit_op_str(mut ctx, "web_html", "html", html) }
 
 // Live App Internals controls (read/update/rollback running Hirsel apps!)
 pub fn app_update(mut ctx: OsCtx, app: String, source: String) waits {

@@ -479,6 +479,8 @@ struct HirselShell {
     present_credits: u32,
     scene_dirty: bool,
     ssh_state: Arc<Mutex<sshd::SshServerState>>,
+    web_apps: Arc<Mutex<HashMap<String, String>>>,
+    web_app_rev: u64,
     diag: Arc<Mutex<Vec<String>>>,
     tx: UnboundedSender<ShellMsg>,
 }
@@ -599,6 +601,7 @@ impl HirselShell {
         acp_bus: facp::BusProxy,
         acp_broker: facp::TokenBrokerProxy,
         ssh_state: Arc<Mutex<sshd::SshServerState>>,
+        web_apps: Arc<Mutex<HashMap<String, String>>>,
     ) -> Result<Self> {
         // 1. Spawn pure-Hirsel hirsel-wm + hirsel-board + hirsel-agent first (all zero-ambient Zircon Jobs!)
         let mut wm = WmClient::spawn().await.context("spawn pure-Hirsel hirsel-wm")?;
@@ -1038,6 +1041,8 @@ impl HirselShell {
             present_credits: 0,
             scene_dirty: true,
             ssh_state,
+            web_apps,
+            web_app_rev: 0,
             diag,
             tx,
         };
@@ -2114,9 +2119,46 @@ impl HirselShell {
                     let ok = self.apply_theme_room(theme).await;
                     results.push(serde_json::json!({ "op": op, "ok": ok, "theme": self.active_theme }));
                 }
-                "web_navigate" => {
+                "web_navigate" | "web_html" => {
                     mutated = true;
-                    let url = op_val["url"].as_str().unwrap_or("http://127.0.0.1:7712/untrusted").to_string();
+                    let raw_url = if op == "web_html" {
+                        format!("data:text/html,{}", op_val["html"].as_str().unwrap_or(""))
+                    } else {
+                        op_val["url"]
+                            .as_str()
+                            .unwrap_or("http://127.0.0.1:7712/untrusted")
+                            .to_string()
+                    };
+                    // Host inline `data:text/html,...` or `os.web_html(...)` on the isolated :7712
+                    // UntrustedWeb server so `#hex` colors, quotes, and full HTML/JS apps render
+                    // reliably in Chromium WebEngine without URL-fragment truncation!
+                    let url = if let Some(html_body) = raw_url
+                        .strip_prefix("data:text/html;charset=utf-8,")
+                        .or_else(|| raw_url.strip_prefix("data:text/html,"))
+                    {
+                        let slug_src = source_app
+                            .map(|s| s.strip_prefix("unit:").unwrap_or(s))
+                            .unwrap_or("live");
+                        let slug: String = slug_src
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                            .collect();
+                        let slug = if slug.is_empty() { "live".to_string() } else { slug };
+                        let doc = if html_body.trim_start().to_ascii_lowercase().starts_with("<!doctype")
+                            || html_body.trim_start().to_ascii_lowercase().starts_with("<html")
+                        {
+                            html_body.to_string()
+                        } else {
+                            format!("<!doctype html><html><head><meta charset=\"utf-8\"></head>{html_body}</html>")
+                        };
+                        if let Ok(mut map) = self.web_apps.lock() {
+                            map.insert(slug.clone(), doc);
+                        }
+                        self.web_app_rev = self.web_app_rev.saturating_add(1);
+                        format!("http://127.0.0.1:7712/app/{slug}?v={}", self.web_app_rev)
+                    } else {
+                        raw_url
+                    };
                     let new_origin = extract_origin(&url);
                     let origin_changed = new_origin != self.untrusted_origin || self.untrusted_web.is_none();
                     if self.wm.latest.layout.web.is_none() {
@@ -2135,7 +2177,7 @@ impl HirselShell {
                         let _ = web._nav.load_url(&url, fweb::LoadUrlParams::default()).await;
                     }
                     scene_needed = true;
-                    results.push(serde_json::json!({ "op": op, "ok": true, "origin": new_origin }));
+                    results.push(serde_json::json!({ "op": op, "ok": true, "url": url, "origin": new_origin }));
                 }
                 "app_update" => {
                     mutated = true;
@@ -4816,6 +4858,7 @@ fn spawn_http_server(
     acp_broker: facp::TokenBrokerProxy,
     tx: UnboundedSender<ShellMsg>,
     diag: Arc<Mutex<Vec<String>>>,
+    web_apps: Arc<Mutex<HashMap<String, String>>>,
 ) {
     fasync::Task::local(async move {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
@@ -4838,8 +4881,9 @@ fn spawn_http_server(
                 let eg = egress.clone();
                 let ab = acp_bus.clone();
                 let tk = acp_broker.clone();
+                let wa = web_apps.clone();
                 fasync::Task::local(async move {
-                    let _ = handle_http_conn(stream, role, &tok, eg, ab, tk, tx_conn, diag_conn).await;
+                    let _ = handle_http_conn(stream, role, &tok, eg, ab, tk, tx_conn, diag_conn, wa).await;
                 })
                 .detach();
             }
@@ -4939,6 +4983,7 @@ async fn handle_http_conn(
     acp_broker: facp::TokenBrokerProxy,
     tx: UnboundedSender<ShellMsg>,
     diag: Arc<Mutex<Vec<String>>>,
+    web_apps: Arc<Mutex<HashMap<String, String>>>,
 ) -> Result<()> {
     let mut buf = vec![0u8; 16384];
     let n = stream.read(&mut buf).await?;
@@ -4993,6 +5038,14 @@ async fn handle_http_conn(
                 "text/html; charset=utf-8",
                 web_content::UNTRUSTED_WEB_HTML.to_string(),
             ),
+            ("GET", p) if p.starts_with("/app/") => {
+                let slug = p.trim_start_matches("/app/").split('?').next().unwrap_or("live");
+                let doc = web_apps.lock().ok().and_then(|m| m.get(slug).cloned());
+                match doc {
+                    Some(html) => ("200 OK", "text/html; charset=utf-8", html),
+                    None => ("404 Not Found", "text/plain", format!("no live web app `{slug}`")),
+                }
+            }
             ("POST", "/_untrusted/spoof-focus") => {
                 let (otx, orx) = oneshot::channel();
                 let _ = tx.unbounded_send(ShellMsg::WmCommand {
@@ -5908,6 +5961,8 @@ async fn main() -> Result<()> {
     let acp_broker = connect_to_protocol::<facp::TokenBrokerMarker>()
         .context("connect private FIDL fuchsia.hirsel.acp.TokenBroker")?;
 
+    let web_apps: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+
     spawn_http_server(
         7711,
         HttpRole::Figments,
@@ -5917,6 +5972,7 @@ async fn main() -> Result<()> {
         acp_broker.clone(),
         tx.clone(),
         diag.clone(),
+        web_apps.clone(),
     );
     spawn_http_server(
         7712,
@@ -5927,6 +5983,7 @@ async fn main() -> Result<()> {
         acp_broker.clone(),
         tx.clone(),
         diag.clone(),
+        web_apps.clone(),
     );
     spawn_http_server(
         7780,
@@ -5937,12 +5994,13 @@ async fn main() -> Result<()> {
         acp_broker.clone(),
         tx.clone(),
         diag.clone(),
+        web_apps.clone(),
     );
 
     let ssh_state = Arc::new(Mutex::new(sshd::SshServerState::load_or_init(2222)));
     sshd::spawn_ssh_server(ssh_state.clone(), tx.clone());
 
-    let mut shell = match HirselShell::new(tx, diag.clone(), egress, acp_bus, acp_broker, ssh_state).await {
+    let mut shell = match HirselShell::new(tx, diag.clone(), egress, acp_bus, acp_broker, ssh_state, web_apps).await {
         Ok(s) => {
             if let Ok(mut g) = diag.lock() {
                 g.push("HirselShell initialized OK".to_string());
