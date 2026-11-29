@@ -36,10 +36,22 @@ pub struct LayoutJson {
     pub ceremony: Option<RectJson>,
 }
 
+fn default_split_x() -> u64 {
+    58
+}
+
+fn default_split_y() -> u64 {
+    50
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScenePlan {
     pub w: u64,
     pub h: u64,
+    #[serde(default = "default_split_x")]
+    pub split_x_pct: u64,
+    #[serde(default = "default_split_y")]
+    pub split_y_pct: u64,
     pub room: String,
     pub focused: String,
     pub sas: bool,

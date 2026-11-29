@@ -39,6 +39,8 @@ fn clone_state(s: wm.WmState) -> wm.WmState {
     wm.WmState(
         width: s.width,
         height: s.height,
+        split_x_pct: s.split_x_pct,
+        split_y_pct: s.split_y_pct,
         room: s.room,
         show_dev: s.show_dev,
         show_activity: s.show_activity,

@@ -4446,12 +4446,82 @@ fn spawn_keyboard_listener(view_ref: fviews::ViewRef, tx: UnboundedSender<ShellM
             warn!("Keyboard.add_listener failed: {e:?}");
             return;
         }
-        info!("Registered root KeyboardListener for Hirsel-OS global hotkeys, SAS, and vm-dev typing");
+        info!("Registered root KeyboardListener for Hirsel-OS global hotkeys, WM resize, SAS, and vm-dev typing");
+        let mut alt_down = false;
+        let mut ctrl_down = false;
+        let mut shift_down = false;
         while let Some(Ok(finput3::KeyboardListenerRequest::OnKeyEvent { event, responder })) =
             stream.next().await
         {
             let mut handled = finput3::KeyEventStatus::NotHandled;
-            if event.type_ == Some(finput3::KeyEventType::Pressed) {
+            let is_pressed = event.type_ == Some(finput3::KeyEventType::Pressed);
+            let is_released = event.type_ == Some(finput3::KeyEventType::Released);
+            if is_pressed || is_released {
+                match event.key {
+                    Some(finput::Key::LeftAlt) | Some(finput::Key::RightAlt) => {
+                        alt_down = is_pressed;
+                    }
+                    Some(finput::Key::LeftCtrl) | Some(finput::Key::RightCtrl) => {
+                        ctrl_down = is_pressed;
+                    }
+                    Some(finput::Key::LeftShift) | Some(finput::Key::RightShift) => {
+                        shift_down = is_pressed;
+                    }
+                    _ => {}
+                }
+            }
+            if is_pressed {
+                let mods = event.modifiers.unwrap_or(finput3::Modifiers::empty());
+                let alt = alt_down
+                    || mods.intersects(
+                        finput3::Modifiers::ALT
+                            | finput3::Modifiers::LEFT_ALT
+                            | finput3::Modifiers::RIGHT_ALT,
+                    );
+                let ctrl = ctrl_down
+                    || mods.intersects(
+                        finput3::Modifiers::CTRL
+                            | finput3::Modifiers::LEFT_CTRL
+                            | finput3::Modifiers::RIGHT_CTRL,
+                    );
+                let shift = shift_down
+                    || mods.intersects(
+                        finput3::Modifiers::SHIFT
+                            | finput3::Modifiers::LEFT_SHIFT
+                            | finput3::Modifiers::RIGHT_SHIFT,
+                    );
+
+                // Window Manager resize shortcuts:
+                //   Alt/Option + Left/Right/Up/Down (or H/J/K/L or [ / ] or 0 to reset)
+                //   Ctrl + Shift + Left/Right/Up/Down (or 0 to reset)
+                let resize_cmd: Option<&'static str> = if (alt && !ctrl) || (ctrl && shift) {
+                    match event.key {
+                        Some(finput::Key::Left) | Some(finput::Key::LeftBrace) => {
+                            Some("SPLIT_X_LEFT")
+                        }
+                        Some(finput::Key::Right) | Some(finput::Key::RightBrace) => {
+                            Some("SPLIT_X_RIGHT")
+                        }
+                        Some(finput::Key::Up) => Some("SPLIT_Y_UP"),
+                        Some(finput::Key::Down) => Some("SPLIT_Y_DOWN"),
+                        Some(finput::Key::H) if alt && !ctrl => Some("SPLIT_X_LEFT"),
+                        Some(finput::Key::L) if alt && !ctrl => Some("SPLIT_X_RIGHT"),
+                        Some(finput::Key::K) if alt && !ctrl => Some("SPLIT_Y_UP"),
+                        Some(finput::Key::J) if alt && !ctrl => Some("SPLIT_Y_DOWN"),
+                        Some(finput::Key::Key0) => Some("SPLIT_RESET"),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(wm_cmd) = resize_cmd {
+                    let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                        cmd: wm_cmd.into(),
+                        reply: None,
+                    });
+                    handled = finput3::KeyEventStatus::Handled;
+                } else {
                 match event.key {
                     Some(finput::Key::F1) => {
                         let _ = tx.unbounded_send(ShellMsg::WmCommand {
@@ -4555,6 +4625,7 @@ fn spawn_keyboard_listener(view_ref: fviews::ViewRef, tx: UnboundedSender<ShellM
                             }
                         }
                     }
+                }
                 }
             }
             let _ = responder.send(handled);
@@ -4933,6 +5004,39 @@ async fn handle_http_conn(
             match orx.await {
                 Ok(v) => ("200 OK", "application/json", v.to_string()),
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+            }
+        }
+        ("POST", "/_hirsel/wm/split") => {
+            let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+            let cmd = parsed
+                .as_ref()
+                .and_then(|v| v["cmd"].as_str())
+                .unwrap_or(body)
+                .trim();
+            if matches!(
+                cmd,
+                "SPLIT_X_LEFT" | "SPLIT_X_RIGHT" | "SPLIT_Y_UP" | "SPLIT_Y_DOWN" | "SPLIT_RESET"
+            ) {
+                let (otx, orx) = oneshot::channel();
+                let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                    cmd: cmd.to_string(),
+                    reply: Some(otx),
+                });
+                match orx.await {
+                    Ok(Ok(plan)) => (
+                        "200 OK",
+                        "application/json",
+                        serde_json::json!({
+                            "ok": true,
+                            "split_x_pct": plan.split_x_pct,
+                            "split_y_pct": plan.split_y_pct,
+                        })
+                        .to_string(),
+                    ),
+                    _ => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),
+                }
+            } else {
+                ("400 Bad Request", "application/json", r#"{"ok":false,"error":"invalid split cmd"}"#.into())
             }
         }
         ("POST", p) if p.starts_with("/_hirsel/units/") && p.ends_with("/compile") => {

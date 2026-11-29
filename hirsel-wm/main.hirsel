@@ -63,6 +63,19 @@ fn parse_event(raw: String) -> Option[wm.Event] {
         let h = parse_u64_or(string.from(parts[2u64]), 800u64)
         return Some(Resize(w: w, h: h))
     }
+    if cmd == "SPLIT_X_LEFT" { return Some(SplitXLeft) }
+    if cmd == "SPLIT_X_RIGHT" { return Some(SplitXRight) }
+    if cmd == "SPLIT_Y_UP" { return Some(SplitYUp) }
+    if cmd == "SPLIT_Y_DOWN" { return Some(SplitYDown) }
+    if cmd == "SPLIT_RESET" { return Some(SplitReset) }
+    if cmd == "SPLIT_X" && list.len(parts) >= 2u64 {
+        let pct = parse_u64_or(string.from(parts[1u64]), 58u64)
+        return Some(SetSplitX(pct: pct))
+    }
+    if cmd == "SPLIT_Y" && list.len(parts) >= 2u64 {
+        let pct = parse_u64_or(string.from(parts[1u64]), 50u64)
+        return Some(SetSplitY(pct: pct))
+    }
     if cmd == "TOGGLE_DEV" || cmd == "TOGGLE_SHELL" { return Some(ToggleDev) }
     if cmd == "TOGGLE_ACTIVITY" { return Some(ToggleActivity) }
     if cmd == "TOGGLE_WEB" { return Some(ToggleWeb) }

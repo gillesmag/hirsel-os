@@ -14,6 +14,12 @@
 pub const TOP_BAR_H: u64 = 44u64
 pub const BORDER_PX: u64 = 2u64
 pub const GAP_PX: u64 = 10u64
+pub const DEFAULT_SPLIT_X_PCT: u64 = 58u64
+pub const DEFAULT_SPLIT_Y_PCT: u64 = 50u64
+pub const SPLIT_STEP_PCT: u64 = 5u64
+pub const MIN_SPLIT_PCT: u64 = 20u64
+pub const MAX_SPLIT_X_PCT: u64 = 85u64
+pub const MAX_SPLIT_Y_PCT: u64 = 80u64
 
 pub type Domain: key = Figments | VmDev | Activity | WebUntrusted | TrustedChrome
 
@@ -40,6 +46,8 @@ pub type OutboxItem: key {
 pub type WmState: key {
     width: u64,
     height: u64,
+    split_x_pct: u64,
+    split_y_pct: u64,
     room: Room,
     show_dev: bool,
     show_activity: bool,
@@ -60,6 +68,13 @@ pub type WmState: key {
 }
 
 pub type Event = Resize(w: u64, h: u64)
+    | SplitXLeft
+    | SplitXRight
+    | SplitYUp
+    | SplitYDown
+    | SplitReset
+    | SetSplitX(pct: u64)
+    | SetSplitY(pct: u64)
     | ToggleDev
     | ToggleActivity
     | ToggleWeb
@@ -89,6 +104,8 @@ pub fn initial(width: u64, height: u64) -> WmState {
     WmState(
         width: safe_w,
         height: safe_h,
+        split_x_pct: DEFAULT_SPLIT_X_PCT,
+        split_y_pct: DEFAULT_SPLIT_Y_PCT,
         room: Darkroom,
         show_dev: false,
         show_activity: false,
@@ -169,6 +186,36 @@ pub fn step(take prev: WmState, take ev: Event) -> WmState {
         Resize(w: w, h: h) => {
             s.width = order.max(w, 640u64)
             s.height = order.max(h, 480u64)
+        },
+        SplitXLeft => {
+            if s.split_x_pct > MIN_SPLIT_PCT + SPLIT_STEP_PCT {
+                s.split_x_pct -= SPLIT_STEP_PCT
+            } else {
+                s.split_x_pct = MIN_SPLIT_PCT
+            }
+        },
+        SplitXRight => {
+            s.split_x_pct = order.min(s.split_x_pct + SPLIT_STEP_PCT, MAX_SPLIT_X_PCT)
+        },
+        SplitYUp => {
+            if s.split_y_pct > MIN_SPLIT_PCT + SPLIT_STEP_PCT {
+                s.split_y_pct -= SPLIT_STEP_PCT
+            } else {
+                s.split_y_pct = MIN_SPLIT_PCT
+            }
+        },
+        SplitYDown => {
+            s.split_y_pct = order.min(s.split_y_pct + SPLIT_STEP_PCT, MAX_SPLIT_Y_PCT)
+        },
+        SplitReset => {
+            s.split_x_pct = DEFAULT_SPLIT_X_PCT
+            s.split_y_pct = DEFAULT_SPLIT_Y_PCT
+        },
+        SetSplitX(pct: pct) => {
+            s.split_x_pct = order.min(order.max(pct, MIN_SPLIT_PCT), MAX_SPLIT_X_PCT)
+        },
+        SetSplitY(pct: pct) => {
+            s.split_y_pct = order.min(order.max(pct, MIN_SPLIT_PCT), MAX_SPLIT_Y_PCT)
         },
         ToggleDev => {
             s.show_dev = !s.show_dev
@@ -324,32 +371,61 @@ pub fn compute_layout(s: WmState) -> Layout {
         )
     }
 
-    // Main spatial canvas gets 58% on the left; side column tiles Shell, Activity Manager, and/or Web #2.
-    let left_w = (work_w * 58u64) / 100u64
+    // Main spatial canvas gets split_x_pct% (default 58%) on the left; side column tiles Shell, Activity Manager, and/or Web #2.
+    let safe_x_pct = order.min(order.max(s.split_x_pct, MIN_SPLIT_PCT), MAX_SPLIT_X_PCT)
+    let safe_y_pct = order.min(order.max(s.split_y_pct, MIN_SPLIT_PCT), MAX_SPLIT_Y_PCT)
+    let left_w = (work_w * safe_x_pct) / 100u64
     let right_x = work_x + left_w + GAP_PX
     let right_w = work_w - left_w - GAP_PX
 
     let fig_rect = Rect(x: work_x, y: work_y, w: left_w, h: work_h)
     let total_gaps = (side_count - 1u64) * GAP_PX
-    let slot_h = (work_h - total_gaps) / side_count
+    let avail_h = work_h - total_gaps
+    let first_h = if side_count == 1u64 {
+        work_h
+    } else if side_count == 2u64 {
+        (avail_h * safe_y_pct) / 100u64
+    } else {
+        (avail_h * safe_y_pct) / 125u64
+    }
+    let rest_h = if side_count == 3u64 {
+        (avail_h - first_h) / 2u64
+    } else {
+        avail_h - first_h
+    }
     let mut cur_y = work_y
     let mut rem = side_count
+    let mut idx = 0u64
 
     let dev_rect: Option[Rect] = if s.show_dev {
-        let h = if rem == 1u64 { (work_y + work_h) - cur_y } else { slot_h }
+        let h = if rem == 1u64 {
+            (work_y + work_h) - cur_y
+        } else if idx == 0u64 {
+            first_h
+        } else {
+            rest_h
+        }
         let r = Rect(x: right_x, y: cur_y, w: right_w, h: h)
         cur_y += h + GAP_PX
         rem -= 1u64
+        idx += 1u64
         Some(r)
     } else {
         None
     }
 
     let act_rect: Option[Rect] = if s.show_activity {
-        let h = if rem == 1u64 { (work_y + work_h) - cur_y } else { slot_h }
+        let h = if rem == 1u64 {
+            (work_y + work_h) - cur_y
+        } else if idx == 0u64 {
+            first_h
+        } else {
+            rest_h
+        }
         let r = Rect(x: right_x, y: cur_y, w: right_w, h: h)
         cur_y += h + GAP_PX
         rem -= 1u64
+        idx += 1u64
         Some(r)
     } else {
         None
@@ -423,6 +499,10 @@ pub fn render_scene_json(s: WmState) -> String {
     string.push_u64(mut out, s.width)
     string.push(mut out, ",\"h\":")
     string.push_u64(mut out, s.height)
+    string.push(mut out, ",\"split_x_pct\":")
+    string.push_u64(mut out, s.split_x_pct)
+    string.push(mut out, ",\"split_y_pct\":")
+    string.push_u64(mut out, s.split_y_pct)
     string.push(mut out, ",\"room\":\"")
     string.push(mut out, room_name(s.room))
     string.push(mut out, "\",\"focused\":\"")

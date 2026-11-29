@@ -1178,6 +1178,22 @@ async function setThemeRoom(room) {
 }
 
 window.addEventListener('keydown', (e) => {
+  // Window Manager split-resize shortcuts work even when Figments Chromium holds focus:
+  //   Alt/Option + ArrowLeft/Right/Up/Down (or H/J/K/L or [ / ] or 0 to reset)
+  //   Ctrl + Shift + ArrowLeft/Right/Up/Down (or 0 to reset)
+  if ((e.altKey && !e.ctrlKey && !e.metaKey) || (e.ctrlKey && e.shiftKey && !e.metaKey)) {
+    let splitCmd = null;
+    if (e.code === 'ArrowLeft' || e.code === 'BracketLeft' || (e.altKey && !e.ctrlKey && e.code === 'KeyH')) splitCmd = 'SPLIT_X_LEFT';
+    else if (e.code === 'ArrowRight' || e.code === 'BracketRight' || (e.altKey && !e.ctrlKey && e.code === 'KeyL')) splitCmd = 'SPLIT_X_RIGHT';
+    else if (e.code === 'ArrowUp' || (e.altKey && !e.ctrlKey && e.code === 'KeyK')) splitCmd = 'SPLIT_Y_UP';
+    else if (e.code === 'ArrowDown' || (e.altKey && !e.ctrlKey && e.code === 'KeyJ')) splitCmd = 'SPLIT_Y_DOWN';
+    else if (e.code === 'Digit0') splitCmd = 'SPLIT_RESET';
+    if (splitCmd) {
+      e.preventDefault();
+      apiPost('/_hirsel/wm/split', JSON.stringify({ cmd: splitCmd })).catch(() => {});
+      return;
+    }
+  }
   if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT' || document.activeElement.tagName === 'TEXTAREA') return;
   if (e.key === '/') {
     e.preventDefault();

@@ -114,7 +114,8 @@ echo "  Control API : http://127.0.0.1:7780/_hirsel/state"
 echo "  Figments UI : http://127.0.0.1:7711/"
 echo "  UI Scale    : Top-right Settings -> Rooms -> UI Scale (100% - 200%)"
 echo "  Mouse Grab  : Click window to capture; Ctrl+Option+G to release"
-echo "  Hotkeys     : F1 Figments | F2 vm-dev | F3 Web | F4 Room | F5 Outbox | F6 SAS | , Settings"
+echo "  Hotkeys     : F1 Figments | F2 vm-dev | F3 Web | F4 Room | F5 Outbox | F6 SAS | F7 Activity | , Settings"
+echo "  WM Resize   : Option+Arrows (or Option+H/J/K/L, Option+[/], Ctrl+Shift+Arrows) | Option+0 reset"
 
 exec qemu-system-aarch64 \
   "${MACHINE_ARGS[@]}" \
