@@ -131,12 +131,17 @@ fuchsia_product_configuration(
                     },
                 },
             },
+            "driver_framework": {
+                "eager_drivers": [
+                    "fuchsia-boot:///usb-composite#meta/usb-composite.cm",
+                ],
+            },
             "fonts": {
                 "font_collection": "small-open-fonts-collection",
             },
             "graphics": {
                 "virtual_console": {
-                    "enable": False,
+                    "enable": True,
                 },
                 "vulkan_icd": {
                     "allow_lavapipe": True,
