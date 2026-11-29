@@ -59,7 +59,7 @@ index b4b0732d31b..c1ffd59cd4f 100644
  )
  # LINT.ThenChange(BUILD.gn)
 diff --git a/src/security/policy/component_manager_policy_eng.json5 b/src/security/policy/component_manager_policy_eng.json5
-index 3af14dec218..cb30407c004 100644
+index 3af14dec218..e73f9916793 100644
 --- a/src/security/policy/component_manager_policy_eng.json5
 +++ b/src/security/policy/component_manager_policy_eng.json5
 @@ -96,6 +96,8 @@
@@ -76,7 +76,7 @@ index 3af14dec218..cb30407c004 100644
                      // This protocol is used by console-launcher to run tests in bringup builds.
                      "/bootstrap/console-launcher",
 +
-+                    // Hirsel-OS Desktop hosts Native Chromium 160 WebEngine (V8 JIT / Wasm) and per-provider ACP MicroVMs.
++                    // Hirsel-OS Desktop hosts Native Chromium 160 WebEngine (V8 JIT / Wasm).
 +                    "/core/session-manager/session:session/hirsel_shell",
 +                    "/core/session-manager/session:session/hirsel_acp",
                  ],
@@ -106,6 +106,127 @@ index 96d932c4dec..50fa5d9f9d7 100644
                  "fuchsia.kernel.Stats",
                  "fuchsia.kernel.VmexResource",
                  "fuchsia.lightsensor.Sensor",
+diff --git a/src/ui/input/drivers/virtio/cpp/input_mouse.cc b/src/ui/input/drivers/virtio/cpp/input_mouse.cc
+index 98f2a1df578..a5773691cbf 100644
+--- a/src/ui/input/drivers/virtio/cpp/input_mouse.cc
++++ b/src/ui/input/drivers/virtio/cpp/input_mouse.cc
+@@ -14,9 +14,19 @@ namespace virtio {
+ 
+ namespace {
+ 
+-constexpr uint16_t kKeyCodeBtnLeft = 0x110;    // BTN_LEFT
+-constexpr uint16_t kKeyCodeBtnRight = 0x111;   // BTN_RIGHT
+-constexpr uint16_t kKeyCodeBtnMiddle = 0x112;  // BTN_MIDDLE
++constexpr uint16_t kKeyCodeBtnLeft = 0x110;      // BTN_LEFT
++constexpr uint16_t kKeyCodeBtnRight = 0x111;     // BTN_RIGHT
++constexpr uint16_t kKeyCodeBtnMiddle = 0x112;    // BTN_MIDDLE
++constexpr uint16_t kKeyCodeBtnSide = 0x113;      // BTN_SIDE
++constexpr uint16_t kKeyCodeBtnExtra = 0x114;     // BTN_EXTRA
++constexpr uint16_t kKeyCodeBtnForward = 0x115;   // BTN_FORWARD
++constexpr uint16_t kKeyCodeBtnBack = 0x116;      // BTN_BACK
++constexpr uint16_t kKeyCodeBtnTask = 0x117;      // BTN_TASK
++constexpr uint16_t kKeyCodeBtnGearDown = 0x150;  // BTN_GEAR_DOWN (336, QEMU wheel release)
++constexpr uint16_t kKeyCodeBtnGearUp = 0x151;    // BTN_GEAR_UP (337, QEMU wheel release)
++
++constexpr uint16_t kRelCodeWheelHiRes = 0x0b;    // REL_WHEEL_HI_RES
++constexpr uint16_t kRelCodeHWheelHiRes = 0x0c;   // REL_HWHEEL_HI_RES
+ 
+ constexpr int64_t kRangeMin = -32767;
+ constexpr int64_t kRangeMax = 32767;
+@@ -100,8 +110,27 @@ void HidMouse::ReceiveKeyEvent(virtio_input_event_t* event) {
+     case kKeyCodeBtnMiddle:
+       button_idx = MouseReport::ButtonIndex::kMid;
+       break;
++    case kKeyCodeBtnGearUp:
++      // QEMU virtio-input-hid emits REL_WHEEL on scroll press, then falls through to
++      // EV_KEY BTN_GEAR_UP (337) with value=0 on release (or value=1 if wheel-axis=false).
++      if (status == VIRTIO_INPUT_EV_KEY_PRESSED) {
++        report_.rel_wheel += 1;
++      }
++      return;
++    case kKeyCodeBtnGearDown:
++      // Same QEMU quirk for scroll down (BTN_GEAR_DOWN = 336).
++      if (status == VIRTIO_INPUT_EV_KEY_PRESSED) {
++        report_.rel_wheel -= 1;
++      }
++      return;
++    case kKeyCodeBtnSide:
++    case kKeyCodeBtnExtra:
++    case kKeyCodeBtnForward:
++    case kKeyCodeBtnBack:
++    case kKeyCodeBtnTask:
++      return;
+     default:
+-      zxlogf(ERROR, "%s: key code %u not supported!", __func__, key_code);
++      zxlogf(DEBUG, "%s: key code %u not supported!", __func__, key_code);
+       return;
+   }
+ 
+@@ -112,23 +141,34 @@ void HidMouse::ReceiveRelEvent(virtio_input_event_t* event) {
+   ZX_DEBUG_ASSERT(event->type == VIRTIO_INPUT_EV_REL);
+   switch (event->code) {
+     case VIRTIO_INPUT_EV_REL_X:
+-      report_.rel_x = static_cast<int16_t>(event->value);
++      report_.rel_x = static_cast<int16_t>(report_.rel_x + static_cast<int16_t>(event->value));
+       break;
+     case VIRTIO_INPUT_EV_REL_Y:
+-      report_.rel_y = static_cast<int16_t>(event->value);
++      report_.rel_y = static_cast<int16_t>(report_.rel_y + static_cast<int16_t>(event->value));
+       break;
+     case VIRTIO_INPUT_EV_REL_HWHEEL:
+-      // TODO(65215): Support horizontal wheel scrolling.
++    case kRelCodeWheelHiRes:
++    case kRelCodeHWheelHiRes:
++      // TODO(65215): Support horizontal / hi-res wheel scrolling.
+       break;
+     case VIRTIO_INPUT_EV_REL_WHEEL:
+-      report_.rel_wheel = static_cast<int16_t>(event->value);
++      report_.rel_wheel =
++          static_cast<int16_t>(report_.rel_wheel + static_cast<int16_t>(event->value));
+       break;
+     default:
+-      zxlogf(ERROR, "%s: event code %u not supported!", __func__, event->code);
++      zxlogf(DEBUG, "%s: event code %u not supported!", __func__, event->code);
+       return;
+   }
+ }
+ 
++zx::time HidMouse::SendReportToAllReaders() {
++  zx::time ts = HidDevice<MouseReport>::SendReportToAllReaders();
++  report_.rel_x = 0;
++  report_.rel_y = 0;
++  report_.rel_wheel = 0;
++  return ts;
++}
++
+ void HidMouse::ReceiveEvent(virtio_input_event_t* event) {
+   switch (event->type) {
+     case VIRTIO_INPUT_EV_KEY:
+diff --git a/src/ui/input/drivers/virtio/cpp/input_mouse.h b/src/ui/input/drivers/virtio/cpp/input_mouse.h
+index 8bc29f9336c..edcf3e837b4 100644
+--- a/src/ui/input/drivers/virtio/cpp/input_mouse.h
++++ b/src/ui/input/drivers/virtio/cpp/input_mouse.h
+@@ -21,9 +21,9 @@ struct MouseReport {
+     kMaxButtonCount = 3,
+   };
+   std::array<bool, kMaxButtonCount> buttons = {false, false, false};
+-  int16_t rel_x;
+-  int16_t rel_y;
+-  int16_t rel_wheel;
++  int16_t rel_x = 0;
++  int16_t rel_y = 0;
++  int16_t rel_wheel = 0;
+ 
+   void ToFidlInputReport(
+       fidl::WireTableBuilder<::fuchsia_input_report::wire::InputReport>& input_report,
+@@ -37,6 +37,7 @@ class HidMouse : public HidDevice<MouseReport> {
+ 
+   fuchsia_input_report::wire::DeviceDescriptor GetDescriptor(fidl::AnyArena& allocator) override;
+   void ReceiveEvent(virtio_input_event_t* event) override;
++  zx::time SendReportToAllReaders() override;
+ 
+  private:
+   void ReceiveRelEvent(virtio_input_event_t* event);
 diff --git a/src/ui/lib/scene_management/src/scene_manager.rs b/src/ui/lib/scene_management/src/scene_manager.rs
 index b03c6b146cd..b2e29934d32 100644
 --- a/src/ui/lib/scene_management/src/scene_manager.rs
