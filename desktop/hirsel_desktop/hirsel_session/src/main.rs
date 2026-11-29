@@ -5,6 +5,7 @@
 // Policy & layout geometry live strictly inside the zero-ambient pure-Hirsel
 // child process `/pkg/bin/hirsel-wm` (wm_client.rs).
 
+mod acp_bridge;
 mod activity;
 mod agent_client;
 mod apps;
@@ -37,6 +38,7 @@ use fidl_fuchsia_ui_input3 as finput3;
 use fidl_fuchsia_ui_pointer as fptr;
 use fidl_fuchsia_ui_views as fviews;
 use fidl_fuchsia_web as fweb;
+use fidl_fuchsia_hirsel_acp as facp;
 use fidl_fuchsia_hirsel_egress as fegress;
 use fuchsia_async as fasync;
 use fuchsia_component::client::connect_to_protocol;
@@ -59,7 +61,13 @@ const BORDER_PX: i32 = 2;
 const STATE_PATH: &str = "/data/hirsel_state.json";
 const INK_PATH: &str = "/data/ink.json";
 const SETTINGS_PATH: &str = "/data/settings.json";
-const SAS_HOSTS: &[&str] = &["api.anthropic.com", "api.openai.com", "api.github.com", "example.com"];
+const SAS_HOSTS: &[&str] = &[
+    "api.anthropic.com",
+    "api.openai.com",
+    "generativelanguage.googleapis.com",
+    "api.github.com",
+    "example.com",
+];
 
 fn default_ui_scale_pct() -> u32 {
     125
@@ -313,6 +321,10 @@ enum ShellMsg {
         name: String,
         reply: oneshot::Sender<serde_json::Value>,
     },
+    McpRpc {
+        request_json: String,
+        reply: oneshot::Sender<serde_json::Value>,
+    },
     SetFigmentsUiTree {
         tree: serde_json::Value,
     },
@@ -412,6 +424,9 @@ struct HirselShell {
     board: BoardClient,
     agent: Option<AgentClient>,
     egress: fegress::GatewayProxy,
+    acp_bus: facp::BusProxy,
+    acp_broker: facp::TokenBrokerProxy,
+    acp_cache: serde_json::Value,
     agent_conn_flag: Arc<AtomicBool>,
     sas_host_idx: usize,
     sas_secret_input: String,
@@ -541,6 +556,8 @@ impl HirselShell {
         tx: UnboundedSender<ShellMsg>,
         diag: Arc<Mutex<Vec<String>>>,
         egress: fegress::GatewayProxy,
+        acp_bus: facp::BusProxy,
+        acp_broker: facp::TokenBrokerProxy,
     ) -> Result<Self> {
         // 1. Spawn pure-Hirsel hirsel-wm + hirsel-board + hirsel-agent first (all zero-ambient Zircon Jobs!)
         let mut wm = WmClient::spawn().await.context("spawn pure-Hirsel hirsel-wm")?;
@@ -963,6 +980,9 @@ impl HirselShell {
             board,
             agent,
             egress,
+            acp_bus,
+            acp_broker,
+            acp_cache: serde_json::json!({}),
             agent_conn_flag,
             sas_host_idx: 0,
             sas_secret_input: String::new(),
@@ -1631,9 +1651,14 @@ impl HirselShell {
             }
         }
         let egress_ok = egress_health(&self.egress).await.is_ok();
+        if let Ok(raw) = self.acp_bus.list_providers().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                self.acp_cache = v;
+            }
+        }
         let fig_up = self.figments_web.is_some();
         let web_up = self.untrusted_web.is_some();
-        self.activity.refresh(&refs, egress_ok, fig_up, web_up).await
+        self.activity.refresh(&refs, egress_ok, fig_up, web_up, &self.acp_cache).await
     }
 
     async fn restart_place(&mut self, name: &str) -> Result<serde_json::Value> {
@@ -1643,6 +1668,12 @@ impl HirselShell {
                 let k = fresh.process().koid().map(|x| x.raw_koid()).unwrap_or(0);
                 self.board = fresh;
                 k
+            }
+            "vm-codex" | "vm-claude" | "vm-antigravity" => {
+                let _ = self.acp_bus.control("vm_stop", name).await;
+                let booted = self.acp_bus.control("vm_boot", name).await.unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_str(&booted).unwrap_or_default();
+                v["vm_koid"].as_u64().unwrap_or(0)
             }
             "hirsel-agent" => {
                 let fresh = AgentClient::spawn().await?;
@@ -1718,6 +1749,7 @@ impl HirselShell {
             untrusted_origin: &self.untrusted_origin,
             powerbox_toast: &self.powerbox_toast,
             settings_json: self.settings_public_json(),
+            acp_json: self.acp_cache.clone(),
         };
         let tree = script::build_os_tree(&inp);
         let stdin = script::encode_hirsel_stdin(&inp, &tree);
@@ -2015,6 +2047,63 @@ impl HirselShell {
                     let r = Box::pin(self.run_live_app(&app)).await;
                     results.push(r);
                 }
+                "ai_complete" => {
+                    let tier = op_val["tier"].as_str().unwrap_or("balanced");
+                    let prompt = op_val["prompt"].as_str().unwrap_or("");
+                    let req = serde_json::json!({
+                        "caller": format!("hirsel:{}", source_app.unwrap_or("script")),
+                        "tier": tier,
+                        "prompt": prompt,
+                    })
+                    .to_string();
+                    let resp = self
+                        .acp_broker
+                        .complete(&req)
+                        .await
+                        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": format!("{e}") }).to_string());
+                    let v: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+                    results.push(serde_json::json!({ "op": op, "result": v }));
+                }
+                "ai_card" => {
+                    mutated = true;
+                    let tier = op_val["tier"].as_str().unwrap_or("balanced");
+                    let title = op_val["title"].as_str().unwrap_or("AI Card");
+                    let prompt = op_val["prompt"].as_str().unwrap_or("");
+                    let req = serde_json::json!({
+                        "caller": format!("hirsel:{}", source_app.unwrap_or("script")),
+                        "tier": tier,
+                        "prompt": prompt,
+                    })
+                    .to_string();
+                    let resp = self
+                        .acp_broker
+                        .complete(&req)
+                        .await
+                        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": format!("{e}") }).to_string());
+                    let v: serde_json::Value = serde_json::from_str(&resp).unwrap_or_default();
+                    let body = v["text"]
+                        .as_str()
+                        .or_else(|| v["hint"].as_str())
+                        .or_else(|| v["error"].as_str())
+                        .unwrap_or("no response");
+                    let id = format!("ai-{}", self.board.latest.cards.len() + 1);
+                    let _ = self.board.put_card(&id, "applet", "violet", 304, 420, 268, 110, title, body).await;
+                    results.push(serde_json::json!({ "op": op, "ok": v["ok"], "id": id, "provider": v["provider"] }));
+                }
+                "acp_boot" => {
+                    mutated = true;
+                    let prov = op_val["provider"].as_str().unwrap_or("claude-code");
+                    let raw = self.acp_bus.control("vm_boot", prov).await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    results.push(serde_json::json!({ "op": op, "result": v }));
+                }
+                "acp_stop" => {
+                    mutated = true;
+                    let prov = op_val["provider"].as_str().unwrap_or("claude-code");
+                    let raw = self.acp_bus.control("vm_stop", prov).await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    results.push(serde_json::json!({ "op": op, "result": v }));
+                }
                 other => {
                     results.push(serde_json::json!({ "op": other, "ok": false, "error": "unknown os@1 op" }));
                 }
@@ -2176,6 +2265,198 @@ impl HirselShell {
                 })
             }
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
+        }
+    }
+
+    async fn handle_mcp_rpc(&mut self, request_json: &str) -> serde_json::Value {
+        let req: serde_json::Value = match serde_json::from_str(request_json) {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+            }
+        };
+        let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+        let method = req["method"].as_str().unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| serde_json::json!({}));
+
+        let res: std::result::Result<serde_json::Value, (i64, String)> = match method {
+            "initialize" => Ok(serde_json::json!({
+                "protocolVersion": "2025-03-26",
+                "serverInfo": { "name": "hirsel-os-mcp", "version": "0.2.0" },
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "listChanged": false }
+                }
+            })),
+            "notifications/initialized" | "ping" => Ok(serde_json::json!({})),
+            "tools/list" => Ok(serde_json::json!({ "tools": acp_bridge::mcp_tools_schema() })),
+            "resources/list" => Ok(serde_json::json!({ "resources": acp_bridge::mcp_resources_schema() })),
+            "resources/read" => {
+                let uri = params["uri"].as_str().unwrap_or("");
+                if !self.wm.latest.capture_allowed {
+                    Err((-32003, "REDACTED_SAS_LOCKED: capture locked during F6 SAS / Ceremony".into()))
+                } else {
+                    let payload = match uri {
+                        "hirsel://tree" => {
+                            let _ = self.collect_activity().await;
+                            let (tree, _) = self.build_tree_and_stdin();
+                            tree
+                        }
+                        "hirsel://activity" => {
+                            let snap = self.collect_activity().await;
+                            serde_json::to_value(&snap).unwrap_or_default()
+                        }
+                        "hirsel://apps" => serde_json::json!({ "apps": self.app_registry.summary_list() }),
+                        "hirsel://acp/providers" => {
+                            let raw = self.acp_bus.list_providers().await.unwrap_or_default();
+                            serde_json::from_str(&raw).unwrap_or_default()
+                        }
+                        _ => return serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32004, "message": format!("unknown resource '{uri}'") }
+                        }),
+                    };
+                    Ok(serde_json::json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "application/json",
+                            "text": payload.to_string(),
+                        }]
+                    }))
+                }
+            }
+            "tools/call" => {
+                let name = params["name"].as_str().unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let locked = !self.wm.latest.capture_allowed;
+                let revoked = !self.wm.latest.agent_conn;
+                if revoked {
+                    Err((-32003, "CARETAKER_REVOKED: F8 kill switch active".into()))
+                } else if locked {
+                    Err((-32003, "REDACTED_SAS_LOCKED: tool access suspended during F6 SAS / Ceremony".into()))
+                } else {
+                    let approval_mode = self
+                        .acp_cache["approval_mode"]
+                        .as_str()
+                        .unwrap_or("auto-apps")
+                        .to_string();
+                    let is_mutation = matches!(
+                        name,
+                        "os_app_hotswap" | "os_app_rollback" | "os_eval_hirsel" | "os_shell_exec" | "os_wm_action"
+                    );
+                    if is_mutation && approval_mode == "read-only" {
+                        Err((-32003, format!("ACP approval_mode is 'read-only'; mutation tool '{name}' denied")))
+                    } else if is_mutation && approval_mode == "supervised" && name != "os_eval_hirsel" {
+                        let summary = format!("MCP_{name}");
+                        let _ = self
+                            .wm
+                            .send(&format!("STAGE {} 42 0 hirsel-os {summary}", self.next_effect_id))
+                            .await;
+                        self.next_effect_id += 1;
+                        let _ = self.apply_scene().await;
+                        Ok(serde_json::json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::json!({
+                                    "staged": true,
+                                    "approval_mode": "supervised",
+                                    "tool": name,
+                                    "note": "Staged in hirsel-wm Powerbox Outbox modal for human approval."
+                                }).to_string()
+                            }]
+                        }))
+                    } else {
+                        let tool_out = match name {
+                            "os_tree" => {
+                                let _ = self.collect_activity().await;
+                                let (tree, _) = self.build_tree_and_stdin();
+                                tree
+                            }
+                            "os_activity" => {
+                                let snap = self.collect_activity().await;
+                                serde_json::to_value(&snap).unwrap_or_default()
+                            }
+                            "os_app_list" => serde_json::json!({ "apps": self.app_registry.summary_list() }),
+                            "os_app_source" => {
+                                let app = args["name"].as_str().unwrap_or("activity");
+                                match self.app_registry.get(app) {
+                                    Some(rec) => serde_json::to_value(rec).unwrap_or_default(),
+                                    None => serde_json::json!({ "ok": false, "error": format!("app '{app}' not found") }),
+                                }
+                            }
+                            "os_app_hotswap" => {
+                                let app = args["name"].as_str().unwrap_or("");
+                                let src = args["source"].as_str().unwrap_or("").to_string();
+                                let note = args["note"].as_str().unwrap_or("mcp hotswap");
+                                self.update_live_app(app, src, note).await
+                            }
+                            "os_app_rollback" => {
+                                let app = args["name"].as_str().unwrap_or("");
+                                self.rollback_live_app(app).await
+                            }
+                            "os_eval_hirsel" => {
+                                let src = args["source"].as_str().unwrap_or("");
+                                let chk = args["check_only"].as_bool().unwrap_or(false);
+                                self.run_hirsel(src, chk, None).await
+                            }
+                            "os_shell_exec" => {
+                                let cmd = args["cmd"].as_str().unwrap_or("");
+                                let r = self.exec_shell_cmd(cmd).await;
+                                serde_json::to_value(&r).unwrap_or_default()
+                            }
+                            "os_wm_action" => {
+                                if let Some(th) = args["theme"].as_str() {
+                                    let ok = self.apply_theme_room(th).await;
+                                    serde_json::json!({ "ok": ok, "theme": self.active_theme })
+                                } else if let Some(sc) = args["ui_scale_pct"].as_u64() {
+                                    self.apply_ui_scale(sc as u32).await;
+                                    serde_json::json!({ "ok": true, "ui_scale_pct": self.settings.ui_scale_pct })
+                                } else {
+                                    let cmd = args["cmd"].as_str().unwrap_or("");
+                                    match self.wm.send(cmd).await {
+                                        Ok(st) => {
+                                            let _ = self.apply_scene().await;
+                                            serde_json::to_value(&st).unwrap_or_default()
+                                        }
+                                        Err(e) => serde_json::json!({ "ok": false, "error": format!("{e:#}") }),
+                                    }
+                                }
+                            }
+                            "os_ai_complete" => {
+                                let req_j = serde_json::json!({
+                                    "caller": "mcp:os_ai_complete",
+                                    "tier": args["tier"].as_str().unwrap_or("balanced"),
+                                    "provider": args["provider"],
+                                    "prompt": args["prompt"].as_str().unwrap_or(""),
+                                    "system": args["system"].as_str().unwrap_or(""),
+                                })
+                                .to_string();
+                                let raw = self.acp_broker.complete(&req_j).await.unwrap_or_default();
+                                serde_json::from_str(&raw).unwrap_or_default()
+                            }
+                            other => serde_json::json!({ "ok": false, "error": format!("unknown MCP tool '{other}'") }),
+                        };
+                        Ok(serde_json::json!({
+                            "content": [{ "type": "text", "text": tool_out.to_string() }]
+                        }))
+                    }
+                }
+            }
+            other => Err((-32601, format!("MCP method '{other}' not found"))),
+        };
+
+        match res {
+            Ok(v) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": v }),
+            Err((code, message)) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
         }
     }
 
@@ -2437,6 +2718,114 @@ impl HirselShell {
                     serde_json::json!({ "error": format!("{e:#}") })
                 }
             },
+            ShellBuiltin::Acp { sub, arg } => match sub.as_str() {
+                "providers" | "status" | "list" => {
+                    let raw = self.acp_bus.list_providers().await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    self.acp_cache = v.clone();
+                    if sub == "providers" || sub == "list" {
+                        let rows: Vec<serde_json::Value> = v["providers"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .map(|p| {
+                                        serde_json::json!({
+                                            "provider": p["id"],
+                                            "vm": p["vm_name"],
+                                            "vm_state": p["vm_state"],
+                                            "backend": p["active_backend"],
+                                            "sealed_key": p["sealed_key_live"],
+                                            "reqs": p["usage"]["requests"],
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        serde_json::Value::Array(rows)
+                    } else {
+                        v
+                    }
+                }
+                "models" => {
+                    let raw = self.acp_bus.list_providers().await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    let mut rows = Vec::new();
+                    if let Some(arr) = v["providers"].as_array() {
+                        for p in arr {
+                            let pid = p["id"].as_str().unwrap_or("");
+                            let def = p["default_model"].as_str().unwrap_or("");
+                            if let Some(ms) = p["models"].as_array() {
+                                for m in ms {
+                                    let mid = m.as_str().unwrap_or("");
+                                    rows.push(serde_json::json!({
+                                        "provider": pid,
+                                        "model": mid,
+                                        "default": mid == def,
+                                        "backend": p["active_backend"],
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    serde_json::Value::Array(rows)
+                }
+                "sessions" => {
+                    let raw = self.acp_bus.control("get_sessions", "").await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    v["sessions"].clone()
+                }
+                "usage" => {
+                    let raw = self.acp_broker.usage().await.unwrap_or_default();
+                    serde_json::from_str(&raw).unwrap_or_default()
+                }
+                "boot" => {
+                    let raw = self.acp_bus.control("vm_boot", &arg).await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+                "stop" => {
+                    let raw = self.acp_bus.control("vm_stop", &arg).await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+                "mode" => {
+                    let raw = self.acp_bus.control("set_approval_mode", &arg).await.unwrap_or_default();
+                    let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                    ok = v["ok"].as_bool().unwrap_or(false);
+                    v
+                }
+                _ => {
+                    ok = false;
+                    serde_json::json!({ "error": "usage: acp providers|status|models|sessions|usage|boot <p>|stop <p>|mode <read-only|supervised|auto-apps>" })
+                }
+            },
+            ShellBuiltin::Ask { tier, prompt } => {
+                let req = serde_json::json!({
+                    "caller": "hirsel-sh",
+                    "tier": tier,
+                    "prompt": prompt,
+                })
+                .to_string();
+                let raw = self
+                    .acp_broker
+                    .complete(&req)
+                    .await
+                    .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": format!("{e}") }).to_string());
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                ok = v["ok"].as_bool().unwrap_or(false);
+                if ok {
+                    serde_json::json!({
+                        "provider": v["provider"],
+                        "model": v["model"],
+                        "backend": v["backend"],
+                        "answer": v["text"],
+                    })
+                } else {
+                    v
+                }
+            }
             ShellBuiltin::Echo { text } => serde_json::Value::String(text),
             ShellBuiltin::Unknown { name } => {
                 // If `name` matches a live Hirsel app in `/data/apps/`, invoke it directly as a shell command!
@@ -2453,8 +2842,17 @@ impl HirselShell {
             }
         };
 
-        let (final_val, force_json) = if ok && !parsed.pipeline.is_empty() {
-            match shell::apply_pipeline(base_val, &parsed.pipeline) {
+        // Support trailing `| ai "<instruction>"` pipeline stage routed to native OS ACP TokenBroker!
+        let mut pipe_stages = parsed.pipeline.clone();
+        let trailing_ai = pipe_stages
+            .last()
+            .and_then(|s| s.trim().strip_prefix("ai ").map(|r| r.trim().trim_matches('"').trim_matches('\'').to_string()));
+        if trailing_ai.is_some() {
+            pipe_stages.pop();
+        }
+
+        let (mut final_val, force_json) = if ok && !pipe_stages.is_empty() {
+            match shell::apply_pipeline(base_val, &pipe_stages) {
                 Ok(v) => v,
                 Err(e) => {
                     ok = false;
@@ -2464,6 +2862,31 @@ impl HirselShell {
         } else {
             (base_val, false)
         };
+
+        if ok {
+            if let Some(instr) = trailing_ai {
+                let ctx_json = final_val.to_string();
+                let req = serde_json::json!({
+                    "caller": "hirsel-sh:pipe",
+                    "tier": "fast",
+                    "system": "You are embedded inside Hirsel-OS hirsel-sh. Answer concisely based on the piped structured OS data.",
+                    "prompt": format!("{instr}\n\nData:\n{}", &ctx_json[..ctx_json.len().min(6000)]),
+                })
+                .to_string();
+                let raw = self.acp_broker.complete(&req).await.unwrap_or_default();
+                let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                ok = v["ok"].as_bool().unwrap_or(false);
+                final_val = if ok {
+                    serde_json::json!({
+                        "provider": v["provider"],
+                        "model": v["model"],
+                        "answer": v["text"],
+                    })
+                } else {
+                    v
+                };
+            }
+        }
 
         let table = shell::format_table(&final_val, force_json);
         if !table.is_empty() {
@@ -2499,6 +2922,15 @@ impl HirselShell {
                 let res = self.wm.send(&cmd).await;
                 if let Ok(ref st) = res {
                     self.agent_conn_flag.store(st.agent_conn, Ordering::Relaxed);
+                    let _ = self
+                        .acp_bus
+                        .control(if st.capture_allowed { "sas_unlock" } else { "sas_lock" }, "")
+                        .await;
+                    if cmd.trim() == "REVOKE" {
+                        let _ = self.acp_bus.control("kill_all", "").await;
+                    } else if cmd.trim() == "RESTORE" {
+                        let _ = self.acp_bus.control("restore", "").await;
+                    }
                     if is_toggle_room {
                         self.active_theme = if st.room == "daylight" {
                             "paper".to_string()
@@ -3351,6 +3783,10 @@ impl HirselShell {
                 let res = self.run_live_app(&name).await;
                 let _ = reply.send(res);
             }
+            ShellMsg::McpRpc { request_json, reply } => {
+                let res = self.handle_mcp_rpc(&request_json).await;
+                let _ = reply.send(res);
+            }
             ShellMsg::SetFigmentsUiTree { tree } => {
                 self.figments_ui_tree = tree;
             }
@@ -3556,6 +3992,8 @@ fn spawn_http_server(
     role: HttpRole,
     session_token: String,
     egress: fegress::GatewayProxy,
+    acp_bus: facp::BusProxy,
+    acp_broker: facp::TokenBrokerProxy,
     tx: UnboundedSender<ShellMsg>,
     diag: Arc<Mutex<Vec<String>>>,
 ) {
@@ -3578,8 +4016,10 @@ fn spawn_http_server(
                 let diag_conn = diag.clone();
                 let tok = session_token.clone();
                 let eg = egress.clone();
+                let ab = acp_bus.clone();
+                let tk = acp_broker.clone();
                 fasync::Task::local(async move {
-                    let _ = handle_http_conn(stream, role, &tok, eg, tx_conn, diag_conn).await;
+                    let _ = handle_http_conn(stream, role, &tok, eg, ab, tk, tx_conn, diag_conn).await;
                 })
                 .detach();
             }
@@ -3588,11 +4028,95 @@ fn spawn_http_server(
     .detach();
 }
 
+async fn handle_acp_ws(
+    stream: fasync::net::TcpStream,
+    ws_key: &str,
+    acp_bus: facp::BusProxy,
+) -> Result<()> {
+    let accept = acp_bridge::ws_accept_key(ws_key);
+    let handshake = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    let (mut tcp_r, tcp_w) = stream.split();
+    let tcp_w = Arc::new(futures::lock::Mutex::new(tcp_w));
+    {
+        let mut w = tcp_w.lock().await;
+        w.write_all(handshake.as_bytes()).await?;
+        w.flush().await?;
+    }
+
+    // Subscribe to live ACP session/update notifications from hirsel_acp.cm
+    let (ev_local, ev_remote) = zx::Socket::create_stream();
+    let _ = acp_bus.open_stream("", ev_remote).await;
+    let tcp_w_ev = Arc::clone(&tcp_w);
+    fasync::Task::local(async move {
+        let mut ev_reader = futures::io::BufReader::new(fasync::Socket::from_socket(ev_local));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match futures::AsyncBufReadExt::read_line(&mut ev_reader, &mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let frame = acp_bridge::ws_encode_text_frame(line.trim());
+                    let mut w = tcp_w_ev.lock().await;
+                    if w.write_all(&frame).await.is_err() {
+                        break;
+                    }
+                    let _ = w.flush().await;
+                }
+            }
+        }
+    })
+    .detach();
+
+    let mut rx_buf = Vec::<u8>::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tcp_r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                rx_buf.extend_from_slice(&chunk[..n]);
+                while let Some(frame) = acp_bridge::ws_try_decode_frame(&mut rx_buf) {
+                    match frame {
+                        acp_bridge::WsFrame::Text(txt) => {
+                            let resp = acp_bus.rpc(&txt).await.unwrap_or_else(|e| {
+                                serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": null,
+                                    "error": { "code": -32000, "message": format!("{e}") }
+                                })
+                                .to_string()
+                            });
+                            let out = acp_bridge::ws_encode_text_frame(&resp);
+                            let mut w = tcp_w.lock().await;
+                            if w.write_all(&out).await.is_err() {
+                                return Ok(());
+                            }
+                            let _ = w.flush().await;
+                        }
+                        acp_bridge::WsFrame::Ping(p) => {
+                            let pong = acp_bridge::ws_encode_pong(&p);
+                            let mut w = tcp_w.lock().await;
+                            let _ = w.write_all(&pong).await;
+                            let _ = w.flush().await;
+                        }
+                        acp_bridge::WsFrame::Close => return Ok(()),
+                        acp_bridge::WsFrame::Ignore => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_http_conn(
     mut stream: fasync::net::TcpStream,
     role: HttpRole,
     session_token: &str,
     egress: fegress::GatewayProxy,
+    acp_bus: facp::BusProxy,
+    acp_broker: facp::TokenBrokerProxy,
     tx: UnboundedSender<ShellMsg>,
     diag: Arc<Mutex<Vec<String>>>,
 ) -> Result<()> {
@@ -3704,7 +4228,84 @@ async fn handle_http_conn(
         }
     }
 
+    // Native ACP WebSocket upgrade on Control API (:7780) & Figments (:7711)
+    if method == "GET" && path == "/_hirsel/acp" {
+        if let Some(ws_key) = header_block.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        }) {
+            return handle_acp_ws(stream, &ws_key, acp_bus).await;
+        }
+    }
+
     let (status, content_type, payload): (&str, &str, String) = match (method, path) {
+        ("GET", "/_hirsel/acp") | ("GET", "/_hirsel/acp/providers") => {
+            match acp_bus.list_providers().await {
+                Ok(raw) => ("200 OK", "application/json", raw),
+                Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+            }
+        }
+        ("POST", "/_hirsel/acp/rpc") => match acp_bus.rpc(body).await {
+            Ok(raw) => ("200 OK", "application/json", raw),
+            Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+        },
+        ("POST", "/_hirsel/acp/complete") => match acp_broker.complete(body).await {
+            Ok(raw) => ("200 OK", "application/json", raw),
+            Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+        },
+        ("GET", "/_hirsel/acp/usage") => match acp_broker.usage().await {
+            Ok(raw) => ("200 OK", "application/json", raw),
+            Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+        },
+        ("POST", "/_hirsel/acp/config") => match acp_bus.control("set_config", body).await {
+            Ok(raw) => ("200 OK", "application/json", raw),
+            Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+        },
+        ("POST", p) if p.starts_with("/_hirsel/acp/providers/") && p.ends_with("/boot") => {
+            let name = p
+                .trim_start_matches("/_hirsel/acp/providers/")
+                .trim_end_matches("/boot");
+            match acp_bus.control("vm_boot", name).await {
+                Ok(raw) => ("200 OK", "application/json", raw),
+                Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+            }
+        }
+        ("POST", p) if p.starts_with("/_hirsel/acp/providers/") && p.ends_with("/stop") => {
+            let name = p
+                .trim_start_matches("/_hirsel/acp/providers/")
+                .trim_end_matches("/stop");
+            match acp_bus.control("vm_stop", name).await {
+                Ok(raw) => ("200 OK", "application/json", raw),
+                Err(e) => ("503 Service Unavailable", "application/json", serde_json::json!({ "error": format!("{e}") }).to_string()),
+            }
+        }
+        ("GET", "/_hirsel/mcp") => (
+            "200 OK",
+            "application/json",
+            serde_json::json!({
+                "server": "hirsel-os-mcp",
+                "transport": "streamable-http",
+                "endpoint": "/_hirsel/mcp",
+                "tools": acp_bridge::mcp_tools_schema(),
+                "resources": acp_bridge::mcp_resources_schema(),
+            })
+            .to_string(),
+        ),
+        ("POST", "/_hirsel/mcp") => {
+            let (otx, orx) = oneshot::channel();
+            let _ = tx.unbounded_send(ShellMsg::McpRpc {
+                request_json: body.to_string(),
+                reply: otx,
+            });
+            match orx.await {
+                Ok(v) => ("200 OK", "application/json", v.to_string()),
+                Err(_) => ("500 Internal Server Error", "application/json", r#"{"error":"mcp"}"#.into()),
+            }
+        }
         ("GET", "/_hirsel/tree") => {
             let (otx, orx) = oneshot::channel();
             let _ = tx.unbounded_send(ShellMsg::GetOsTree { reply: otx });
@@ -4344,12 +4945,43 @@ async fn main() -> Result<()> {
     let session_token = generate_session_token();
     let egress = connect_to_protocol::<fegress::GatewayMarker>()
         .context("connect private FIDL hirsel.egress.Gateway")?;
+    let acp_bus = connect_to_protocol::<facp::BusMarker>()
+        .context("connect private FIDL fuchsia.hirsel.acp.Bus")?;
+    let acp_broker = connect_to_protocol::<facp::TokenBrokerMarker>()
+        .context("connect private FIDL fuchsia.hirsel.acp.TokenBroker")?;
 
-    spawn_http_server(7711, HttpRole::Figments, session_token.clone(), egress.clone(), tx.clone(), diag.clone());
-    spawn_http_server(7712, HttpRole::UntrustedWeb, session_token.clone(), egress.clone(), tx.clone(), diag.clone());
-    spawn_http_server(7780, HttpRole::HostControl, session_token, egress.clone(), tx.clone(), diag.clone());
+    spawn_http_server(
+        7711,
+        HttpRole::Figments,
+        session_token.clone(),
+        egress.clone(),
+        acp_bus.clone(),
+        acp_broker.clone(),
+        tx.clone(),
+        diag.clone(),
+    );
+    spawn_http_server(
+        7712,
+        HttpRole::UntrustedWeb,
+        session_token.clone(),
+        egress.clone(),
+        acp_bus.clone(),
+        acp_broker.clone(),
+        tx.clone(),
+        diag.clone(),
+    );
+    spawn_http_server(
+        7780,
+        HttpRole::HostControl,
+        session_token,
+        egress.clone(),
+        acp_bus.clone(),
+        acp_broker.clone(),
+        tx.clone(),
+        diag.clone(),
+    );
 
-    let mut shell = match HirselShell::new(tx, diag.clone(), egress).await {
+    let mut shell = match HirselShell::new(tx, diag.clone(), egress, acp_bus, acp_broker).await {
         Ok(s) => {
             if let Ok(mut g) = diag.lock() {
                 g.push("HirselShell initialized OK".to_string());

@@ -899,7 +899,31 @@ pub const FIGMENTS_INDEX_HTML: &str = r#"<!doctype html>
           <button class="btn sm" onclick="runSelectedApp()">Run</button>
           <button class="btn sm" id="app-rollback-btn" onclick="rollbackSelectedApp()">Rollback</button>
         </div>
+        <div class="panel-row">
+          <input id="app-ai-prompt" placeholder="Ask Codex / Antigravity / Claude to edit this app…" style="flex:1" />
+          <button class="btn sm" onclick="aiEditSelectedApp()">Edit w/ AI</button>
+        </div>
         <pre id="app-out">Ready · select `activity`, `applet_monitor`, `shell`, `os`, or `hirsel-wm`.</pre>
+      </div>
+      <div class="panel">
+        <div class="panel-row">
+          <h3>Native OS ACP Layer (Codex · Antigravity · Claude)</h3>
+          <button class="btn sm" onclick="refreshAcpProviders()">Refresh</button>
+        </div>
+        <div class="panel-row">
+          <select id="acp-provider" style="flex:1">
+            <option value="codex">codex (vm-codex)</option>
+            <option value="antigravity">antigravity (vm-antigravity)</option>
+            <option value="claude-code">claude-code (vm-claude)</option>
+          </select>
+          <button class="btn sm" onclick="acpBootSelected()">Boot VM</button>
+          <button class="btn sm" onclick="acpStopSelected()">Stop VM</button>
+        </div>
+        <div class="panel-row">
+          <input id="acp-prompt" placeholder="Ask OS Token Broker (tier: balanced)…" style="flex:1" />
+          <button class="btn primary sm" onclick="acpAsk()">Ask</button>
+        </div>
+        <pre id="acp-out">ACP Bus ready · ws://:7780/_hirsel/acp · MCP /_hirsel/mcp</pre>
       </div>
       <div class="panel">
         <h3>Run Hirsel Script (os@1 Library)</h3>
@@ -984,6 +1008,7 @@ function toggleDrawer(force) {
   if (open) {
     toggleSettings(false);
     refreshAppsList();
+    refreshAcpProviders();
   }
 }
 
@@ -1611,6 +1636,54 @@ async function rollbackSelectedApp() {
   document.getElementById('app-out').textContent = JSON.stringify(await r.json(), null, 2);
   await refreshAppsList();
   pollState();
+}
+async function aiEditSelectedApp() {
+  const name = document.getElementById('app-select').value;
+  const instr = document.getElementById('app-ai-prompt').value.trim();
+  if (!instr) return;
+  const curSrc = document.getElementById('app-source').value;
+  document.getElementById('app-out').textContent = 'Requesting code-tier completion from OS ACP TokenBroker…';
+  const r = await apiPost('/_hirsel/acp/complete', JSON.stringify({
+    caller: 'figments-editor',
+    tier: 'code',
+    system: 'Return ONLY valid Hirsel source code using the os@1 library (no markdown fences).',
+    prompt: `Edit Hirsel app "${name}" per instruction: ${instr}\n\nCurrent source:\n${curSrc}`,
+  }));
+  const res = await r.json();
+  if (res.ok && res.text) {
+    document.getElementById('app-source').value = res.text.trim();
+    document.getElementById('app-out').textContent = `Drafted by ${res.provider} (${res.model}, ${res.backend}). Click "Check & Hot-Swap" to apply.`;
+  } else {
+    document.getElementById('app-out').textContent = JSON.stringify(res, null, 2);
+  }
+}
+async function refreshAcpProviders() {
+  try {
+    const r = await fetch('/_hirsel/acp/providers');
+    const j = await r.json();
+    const lines = (j.providers || []).map((p) => `${p.id}: vm=${p.vm_state} backend=${p.active_backend} key=${p.sealed_key_live} reqs=${p.usage ? p.usage.requests : 0}`);
+    lines.push(`mode=${j.approval_mode} hypervisor=${j.hypervisor_supported} mcp=/_hirsel/mcp`);
+    document.getElementById('acp-out').textContent = lines.join('\n');
+  } catch (e) {
+    document.getElementById('acp-out').textContent = 'ACP unavailable: ' + e;
+  }
+}
+async function acpBootSelected() {
+  const p = document.getElementById('acp-provider').value;
+  const r = await apiPost('/_hirsel/acp/providers/' + encodeURIComponent(p) + '/boot', '{}');
+  document.getElementById('acp-out').textContent = JSON.stringify(await r.json(), null, 2);
+}
+async function acpStopSelected() {
+  const p = document.getElementById('acp-provider').value;
+  const r = await apiPost('/_hirsel/acp/providers/' + encodeURIComponent(p) + '/stop', '{}');
+  document.getElementById('acp-out').textContent = JSON.stringify(await r.json(), null, 2);
+}
+async function acpAsk() {
+  const prompt = document.getElementById('acp-prompt').value.trim();
+  if (!prompt) return;
+  document.getElementById('acp-out').textContent = 'Streaming from OS TokenBroker…';
+  const r = await apiPost('/_hirsel/acp/complete', JSON.stringify({ caller: 'figments-drawer', tier: 'balanced', prompt }));
+  document.getElementById('acp-out').textContent = JSON.stringify(await r.json(), null, 2);
 }
 async function inspectTree() {
   const r = await fetch('/_hirsel/tree');

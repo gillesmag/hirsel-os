@@ -1,0 +1,74 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+@available(added=HEAD)
+library fuchsia.hirsel.acp;
+
+using zx;
+
+// Native Hirsel-OS ACP (Agent Client Protocol) Bus.
+// Unifies Codex, Antigravity, and Claude Code (running inside per-provider Tier-2 Linux MicroVMs
+// with pure-Zircon egress_gw.cm streaming fallback) behind one capability-isolated Fuchsia component.
+@discoverable
+closed protocol Bus {
+    // Lists provider status, MicroVM state, auth state, models, modes, and tier routing.
+    strict ListProviders() -> (struct {
+        json string:65536;
+    });
+
+    // Executes an ACP JSON-RPC 2.0 request (`initialize`, `authenticate`, `session/new`,
+    // `session/load`, `session/prompt`, `session/cancel`, `session/set_mode`, `session/set_model`).
+    strict Rpc(struct {
+        request_json string:65536;
+    }) -> (struct {
+        response_json string:65536;
+    });
+
+    // Subscribes to live newline-delimited ACP JSON-RPC `session/update` notifications
+    // (or all sessions if `session_id` is empty).
+    strict OpenStream(resource struct {
+        session_id string:128;
+        events zx.Handle:SOCKET;
+    }) -> (struct {
+        ok bool;
+        error string:1024;
+    });
+
+    // OS policy & lifecycle control (`sas_lock`, `sas_unlock`, `kill_all`, `vm_boot`, `vm_stop`,
+    // `set_config`, `set_approval_mode`, `get_sessions`).
+    strict Control(struct {
+        op string:64;
+        arg string:4096;
+    }) -> (struct {
+        json string:65536;
+    });
+};
+
+// Native Hirsel-OS Token / Inference Broker.
+// Allows OS features (`hirsel-sh`, Figments inline Hirsel editor, Activity Manager, `hirsel-agent`,
+// and live Hirsel `os@1` scripts) to draw tokens automatically by tier (`fast`, `balanced`, `code`,
+// `reasoning`) from connected ACP providers without ever touching credentials.
+@discoverable
+closed protocol TokenBroker {
+    // Single-shot tiered completion returning JSON with `text`, `provider`, `model`,
+    // `backend`, `input_tokens`, `output_tokens`, `cost_micros`, `latency_ms`.
+    strict Complete(struct {
+        request_json string:65536;
+    }) -> (struct {
+        response_json string:65536;
+    });
+
+    // Streaming tiered completion emitting newline-delimited JSON token deltas onto `out`.
+    strict CompleteStream(resource struct {
+        request_json string:65536;
+        out zx.Handle:SOCKET;
+    }) -> (struct {
+        ok bool;
+        meta_json string:16384;
+    });
+
+    // Live token usage, tok/s, active leases, and estimated cost across all providers & callers.
+    strict Usage() -> (struct {
+        json string:65536;
+    });
+};

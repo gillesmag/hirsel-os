@@ -243,6 +243,7 @@ impl ActivityMonitor {
         egress_healthy: bool,
         figments_web_up: bool,
         untrusted_web_up: bool,
+        acp_json: &serde_json::Value,
     ) -> ActivitySnapshot {
         let now_ns = zx::MonotonicInstant::get().into_nanos();
         let uptime_sec = (now_ns.max(0) as u64) / 1_000_000_000;
@@ -349,6 +350,58 @@ impl ActivityMonitor {
             rss_mb: 0.0,
             cpu_ms: 0,
         });
+        entries.push(ProcessEntry {
+            koid: 0,
+            name: "hirsel_acp.cm".to_string(),
+            role: "Native OS ACP Bus & Token Broker".to_string(),
+            tier: "component".to_string(),
+            status: if acp_json["killed"].as_bool() == Some(true) {
+                "revoked".to_string()
+            } else if acp_json["component"].is_string() {
+                "running".to_string()
+            } else {
+                "starting".to_string()
+            },
+            restartable: false,
+            threads: 0,
+            private_bytes: 0,
+            shared_bytes: 0,
+            scaled_shared_bytes: 0,
+            rss_bytes: 0,
+            rss_mb: 0.0,
+            cpu_ms: 0,
+        });
+        if let Some(provs) = acp_json["providers"].as_array() {
+            for p in provs {
+                let vm_state = p["vm_state"].as_str().unwrap_or("stopped");
+                let backend = p["active_backend"].as_str().unwrap_or("unconfigured");
+                if vm_state != "stopped" || backend != "unconfigured" {
+                    entries.push(ProcessEntry {
+                        koid: p["vm_koid"].as_u64().unwrap_or(0),
+                        name: p["vm_name"].as_str().unwrap_or("vm-acp").to_string(),
+                        role: format!("ACP {} ({})", p["id"].as_str().unwrap_or("?"), backend),
+                        tier: if vm_state == "ready" || vm_state == "booting" {
+                            "microvm".to_string()
+                        } else {
+                            "acp".to_string()
+                        },
+                        status: if vm_state == "ready" || backend == "egress_direct" {
+                            "running".to_string()
+                        } else {
+                            vm_state.to_string()
+                        },
+                        restartable: true,
+                        threads: 0,
+                        private_bytes: 0,
+                        shared_bytes: 0,
+                        scaled_shared_bytes: 0,
+                        rss_bytes: 0,
+                        rss_mb: 0.0,
+                        cpu_ms: 0,
+                    });
+                }
+            }
+        }
         if figments_web_up {
             entries.push(ProcessEntry {
                 koid: 0,

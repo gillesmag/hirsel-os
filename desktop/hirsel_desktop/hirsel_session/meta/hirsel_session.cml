@@ -19,6 +19,10 @@
             url: "#meta/egress_gw.cm",
         },
         {
+            name: "hirsel_acp",
+            url: "#meta/hirsel_acp.cm",
+        },
+        {
             name: "context_provider",
             url: "fuchsia-pkg://fuchsia.com/web_engine#meta/context_provider.cm",
         },
@@ -31,6 +35,7 @@
             to: [
                 "#hirsel_shell",
                 "#egress_gw",
+                "#hirsel_acp",
                 "#context_provider",
             ],
         },
@@ -58,10 +63,41 @@
             availability: "same_as_target",
         },
 
-        // Private FIDL capability route: ONLY hirsel_shell can talk to egress_gw (NEVER Chromium!)
+        // Private FIDL capability route: ONLY hirsel_shell and hirsel_acp can talk to egress_gw (NEVER Chromium!)
         {
             protocol: [ "fuchsia.hirsel.egress.Gateway" ],
             from: "#egress_gw",
+            to: [
+                "#hirsel_shell",
+                "#hirsel_acp",
+            ],
+        },
+
+        // Native OS ACP Layer & Token Broker capabilities -> hirsel_acp
+        {
+            protocol: [
+                "fuchsia.kernel.HypervisorResource",
+                "fuchsia.kernel.VmexResource",
+                "fuchsia.process.Launcher",
+            ],
+            from: "parent",
+            to: "#hirsel_acp",
+            availability: "same_as_target",
+        },
+        {
+            storage: "data",
+            from: "parent",
+            to: "#hirsel_acp",
+            availability: "same_as_target",
+        },
+
+        // Private FIDL capability route: ONLY hirsel_shell can talk to hirsel_acp (NEVER Chromium!)
+        {
+            protocol: [
+                "fuchsia.hirsel.acp.Bus",
+                "fuchsia.hirsel.acp.TokenBroker",
+            ],
+            from: "#hirsel_acp",
             to: "#hirsel_shell",
         },
 

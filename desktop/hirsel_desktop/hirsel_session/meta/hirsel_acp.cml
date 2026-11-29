@@ -1,0 +1,51 @@
+// Isolated Native OS ACP Layer & Tiered Token Broker Component (`hirsel_acp.cm`).
+//
+// Security boundaries:
+//   - Manages per-provider Tier-2 Linux MicroVMs (`vm-codex`, `vm-claude`, `vm-antigravity`)
+//     via `/pkg/bin/hirsel-vm-host` inside isolated child Zircon Jobs.
+//   - Routes ALL outbound LLM/OAuth traffic strictly through private FIDL `fuchsia.hirsel.egress.Gateway`.
+//   - Exposes `fuchsia.hirsel.acp.Bus` and `fuchsia.hirsel.acp.TokenBroker` ONLY to `hirsel_shell.cm`
+//     (never to untrusted Chromium contexts).
+{
+    include: [
+        "//sdk/lib/inspect/client.shard.cml",
+        "syslog/client.shard.cml",
+    ],
+    program: {
+        runner: "elf",
+        binary: "bin/hirsel_acp",
+    },
+    capabilities: [
+        { protocol: "fuchsia.hirsel.acp.Bus" },
+        { protocol: "fuchsia.hirsel.acp.TokenBroker" },
+    ],
+    use: [
+        {
+            protocol: [
+                "fuchsia.hirsel.egress.Gateway",
+                "fuchsia.process.Launcher",
+            ],
+        },
+        {
+            protocol: [
+                "fuchsia.kernel.HypervisorResource",
+                "fuchsia.kernel.VmexResource",
+            ],
+            availability: "optional",
+        },
+        {
+            storage: "data",
+            path: "/data",
+            availability: "optional",
+        },
+    ],
+    expose: [
+        {
+            protocol: [
+                "fuchsia.hirsel.acp.Bus",
+                "fuchsia.hirsel.acp.TokenBroker",
+            ],
+            from: "self",
+        },
+    ],
+}

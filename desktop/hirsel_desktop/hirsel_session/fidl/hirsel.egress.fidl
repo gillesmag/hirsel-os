@@ -4,7 +4,9 @@
 @available(added=HEAD)
 library fuchsia.hirsel.egress;
 
-// Private capability-routed protocol between isolated `egress_gw.cm` and `hirsel_shell.cm`.
+using zx;
+
+// Private capability-routed protocol between isolated `egress_gw.cm` and `hirsel_shell.cm` / `hirsel_acp.cm`.
 // Untrusted Chromium contexts and Tier-2 Linux MicroVMs have NO direct access to this protocol
 // and `egress_gw.cm` listens on ZERO TCP ports.
 @discoverable
@@ -31,5 +33,28 @@ closed protocol Gateway {
     }) -> (struct {
         status uint16;
         json string:65536;
+    });
+
+    // Streaming TLS 1.3 HTTPS / SSE proxy: writes raw response body bytes (e.g. SSE chunks)
+    // directly into `stream` without the 48 KiB single-shot cap.
+    strict ProxyStream(resource struct {
+        request_json string:65536;
+        stream zx.Handle:SOCKET;
+    }) -> (struct {
+        status uint16;
+        headers_json string:16384;
+    });
+
+    // Strict per-VM host-allowlisted TCP tunnel (`HTTPS_PROXY CONNECT`) for provider MicroVM
+    // OAuth / subscription sessions (e.g. vm-codex -> openai.com, vm-claude -> anthropic.com,
+    // vm-antigravity -> googleapis.com).
+    strict ConnectTunnel(resource struct {
+        host string:256;
+        port uint16;
+        vm_scope string:64;
+        tunnel zx.Handle:SOCKET;
+    }) -> (struct {
+        status uint16;
+        error string:1024;
     });
 };

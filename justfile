@@ -219,6 +219,7 @@ build-linux-ssh-initrd: build-dropbear
     fi
     python3 - \
       "{{root}}/examples/linux-vm/init.sh" \
+      "{{root}}/examples/linux-vm/acp-supervisor.sh" \
       "/usr/bin/busybox" \
       "$OUT/dropbear" \
       "$OUT/dbclient" \
@@ -231,17 +232,18 @@ build-linux-ssh-initrd: build-dropbear
     import sys, stat, subprocess
 
     init_sh = open(sys.argv[1], "rb").read()
-    busybox = open(sys.argv[2], "rb").read()
-    dropbear = open(sys.argv[3], "rb").read()
-    dbclient = open(sys.argv[4], "rb").read()
-    scp_bin = open(sys.argv[5], "rb").read()
-    dropbearkey = open(sys.argv[6], "rb").read()
-    dropbearconvert = open(sys.argv[7], "rb").read()
-    host_key = open(sys.argv[8], "rb").read()
-    auth_keys = open(sys.argv[9], "rb").read()
-    out_path = sys.argv[10]
+    acp_sup_sh = open(sys.argv[2], "rb").read()
+    busybox = open(sys.argv[3], "rb").read()
+    dropbear = open(sys.argv[4], "rb").read()
+    dbclient = open(sys.argv[5], "rb").read()
+    scp_bin = open(sys.argv[6], "rb").read()
+    dropbearkey = open(sys.argv[7], "rb").read()
+    dropbearconvert = open(sys.argv[8], "rb").read()
+    host_key = open(sys.argv[9], "rb").read()
+    auth_keys = open(sys.argv[10], "rb").read()
+    out_path = sys.argv[11]
 
-    applets = subprocess.check_output([sys.argv[2], "--list"], text=True).split()
+    applets = subprocess.check_output([sys.argv[3], "--list"], text=True).split()
     out = bytearray()
     ino = 1
 
@@ -259,7 +261,7 @@ build-linux-ssh-initrd: build-dropbear
         out.extend(data)
         while len(out) % 4: out.append(0)
 
-    for d in ["bin", "sbin", "usr", "usr/bin", "usr/sbin", "dev", "dev/pts", "proc", "sys",
+    for d in ["bin", "sbin", "usr", "usr/bin", "usr/sbin", "usr/local", "usr/local/bin", "dev", "dev/pts", "proc", "sys",
               "etc", "etc/dropbear", "root", "root/.ssh", "tmp", "run", "var", "var/log"]:
         mode = stat.S_IFDIR | (0o700 if d.startswith("root") else 0o755)
         entry(d, mode)
@@ -272,6 +274,7 @@ build-linux-ssh-initrd: build-dropbear
     entry("dev/urandom", stat.S_IFCHR | 0o666, rdev_maj=1, rdev_min=9)
 
     entry("init", stat.S_IFREG | 0o755, data=init_sh)
+    entry("usr/local/bin/acp-supervisor.sh", stat.S_IFREG | 0o755, data=acp_sup_sh)
     entry("bin/busybox", stat.S_IFREG | 0o755, data=busybox)
     for app in applets:
         if app in ("busybox", "init", "linuxrc", "[", "[["):
@@ -1193,6 +1196,7 @@ build-desktop-arm64:
     cd "{{root}}"
     just build-places-arm64
     just build-eval-arm64
+    just build-vm-host-arm64
     cd "{{fuchsia}}"
     PATH="{{fuchsia}}/.jiri_root/bin:$PATH" fx --dir out/hirsel-desktop.arm64 build //products/hirsel_desktop:hirsel_desktop.arm64
     ls -lh out/hirsel-desktop.arm64/obj/products/hirsel_desktop/hirsel_desktop.arm64/product_bundle/system_a/
@@ -1211,14 +1215,33 @@ build-vm-host:
     CLANG="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/clang"
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
     CARGO_BIN="{{fuchsia}}/prebuilt/third_party/rust/linux-x64/bin/cargo"
-    mkdir -p "{{out_dir}}" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt"
+    mkdir -p "{{out_dir}}" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64"
     RUSTC="$RUSTC" \
     CARGO_TARGET_X86_64_UNKNOWN_FUCHSIA_LINKER="$CLANG" \
     CARGO_TARGET_X86_64_UNKNOWN_FUCHSIA_RUSTFLAGS="-C link-arg=--target=x86_64-unknown-fuchsia -C link-arg=--sysroot=${SYSROOT} -C link-arg=-fuse-ld=lld -C link-arg=-L${SYSROOT}/lib -C link-arg=-L${BUILD_DIR}/user.basic_x64-shared -C link-arg=-L${BUILD_DIR}/user.libc_x64/link_stub -C link-arg=-L${BUILD_DIR}/x64-shared/link_stub -C link-arg=-L{{fuchsia}}/prebuilt/third_party/clang/linux-x64/lib/x86_64-unknown-fuchsia -C link-arg=-Wl,--no-as-needed -C link-arg=-lfdio -C link-arg=-Wl,--as-needed -C panic=abort" \
       "$CARGO_BIN" build --manifest-path "{{root}}/Cargo.toml" -p hirsel-vm-host --target x86_64-unknown-fuchsia --release
     "$STRIP" --strip-all "{{root}}/target/x86_64-unknown-fuchsia/release/hirsel-vm-host" -o "{{out_dir}}/hirsel-vm-host"
-    cp "{{out_dir}}/hirsel-vm-host" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/hirsel-vm-host"
+    cp "{{out_dir}}/hirsel-vm-host" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64/hirsel-vm-host"
     ls -lh "{{out_dir}}/hirsel-vm-host"
+
+# Cross-compile Rust Tier-2 ARM64 EL2/GICv3 Linux MicroVM host (hirsel-vm-host) for aarch64-unknown-fuchsia
+build-vm-host-arm64:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    BUILD_DIR="{{fuchsia}}/out/hirsel-desktop.arm64"
+    SYSROOT="${BUILD_DIR}/regenerator_outputs/fuchsia_platform_sysroot/sysroot"
+    RUSTC="{{fuchsia}}/prebuilt/third_party/rust/linux-x64/bin/rustc"
+    CLANG="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/clang"
+    STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
+    CARGO_BIN="{{fuchsia}}/prebuilt/third_party/rust/linux-x64/bin/cargo"
+    mkdir -p "{{out_dir}}/arm64" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64"
+    RUSTC="$RUSTC" \
+    CARGO_TARGET_AARCH64_UNKNOWN_FUCHSIA_LINKER="$CLANG" \
+    CARGO_TARGET_AARCH64_UNKNOWN_FUCHSIA_RUSTFLAGS="-Zfixed-x18 -C link-arg=--target=aarch64-unknown-fuchsia -C link-arg=--sysroot=${SYSROOT} -C link-arg=-fuse-ld=lld -C link-arg=-L${SYSROOT}/lib -C link-arg=-L${BUILD_DIR}/user.basic_arm64-shared -C link-arg=-L${BUILD_DIR}/user.libc_arm64/link_stub -C link-arg=-L${BUILD_DIR}/arm64-shared/link_stub -C link-arg=-L{{fuchsia}}/prebuilt/third_party/clang/linux-x64/lib/aarch64-unknown-fuchsia -C link-arg=-Wl,--no-as-needed -C link-arg=-lfdio -C link-arg=-Wl,--as-needed -C panic=abort" \
+      "$CARGO_BIN" build --manifest-path "{{root}}/Cargo.toml" -p hirsel-vm-host --target aarch64-unknown-fuchsia --release
+    "$STRIP" --strip-all "{{root}}/target/aarch64-unknown-fuchsia/release/hirsel-vm-host" -o "{{out_dir}}/arm64/hirsel-vm-host"
+    cp "{{out_dir}}/arm64/hirsel-vm-host" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64/hirsel-vm-host"
+    ls -lh "{{out_dir}}/arm64/hirsel-vm-host"
 
 # Re-bundle real Figments canvas engine (A* elbow router + perfect-freehand + OKLCH themes) from /workspace/figments-hirsel
 bundle-figments figments_dir="/workspace/figments-hirsel":

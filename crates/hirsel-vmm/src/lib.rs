@@ -9,7 +9,9 @@
 //!   (`run_linux_kernel`) with 16550A COM1 console, CMOS/RTC, i8042 `reboot=k`,
 //!   KVM pvclock, and in-kernel x2APIC timer virtualization.
 
+pub mod arm64;
 pub mod linux_boot;
+#[cfg(not(target_arch = "aarch64"))]
 pub mod mmio;
 pub mod nat;
 pub mod virtio_blk_mmio;
@@ -21,7 +23,7 @@ use core::ptr;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "fuchsia")]
+#[cfg(all(target_os = "fuchsia", target_arch = "x86_64"))]
 use virtio_blk_mmio::VmBlockBackend;
 use virtio_console_mmio::VirtioConsoleChannel;
 use virtio_net_mmio::VirtioNetChannel;
@@ -431,7 +433,7 @@ pub fn load_linux_kernel_into_ram(
     load_linux_kernel_into_ram_smp(kernel, initrd, cmdline, ram, 1)
 }
 
-#[cfg(target_os = "fuchsia")]
+#[cfg(all(target_os = "fuchsia", target_arch = "x86_64"))]
 mod fuchsia_vmm {
     use super::*;
     use crate::mmio::{MmioAccess, decode_mmio_inst, fetch_guest_inst_bytes, get_gpr, set_gpr};
@@ -2097,10 +2099,13 @@ mod fuchsia_vmm {
     }
 }
 
-#[cfg(target_os = "fuchsia")]
+#[cfg(all(target_os = "fuchsia", target_arch = "x86_64"))]
 pub use fuchsia_vmm::{
     run_elf_microvm, run_linux_kernel, run_linux_user_elf, run_managed_linux_vm, run_raw_microvm,
 };
+
+#[cfg(all(target_os = "fuchsia", target_arch = "aarch64"))]
+pub use arm64::fuchsia_arm64::run_managed_linux_vm;
 
 #[cfg(test)]
 mod tests {

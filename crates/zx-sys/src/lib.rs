@@ -219,6 +219,17 @@ impl Default for zx_port_packet_t {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct zx_vcpu_state_t {
+    pub x: [u64; 31],
+    pub sp: u64,
+    pub cpsr: u32,
+    pub _pad: [u8; 4],
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct zx_vcpu_state_t {
@@ -258,6 +269,21 @@ pub struct zx_packet_guest_bell_t {
     pub reserved2: u64,
 }
 
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct zx_packet_guest_mem_t {
+    pub addr: u64,
+    pub access_size: u8,
+    pub sign_extend: u8,
+    pub xt: u8,
+    pub read: u8,
+    pub _pad: [u8; 4],
+    pub data: u64,
+    pub reserved: u64,
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct zx_packet_guest_mem_t {

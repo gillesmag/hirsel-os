@@ -57,11 +57,14 @@ if [ -x /sbin/dropbear ]; then
   /sbin/dropbear -E -p 22 -r /etc/dropbear/dropbear_ed25519_host_key
 fi
 
-# Start Virtio-Console (/dev/hvc0) guest-agent loop for network-less `hirsel-os-ctl vm exec`.
+# Start Virtio-Console (/dev/hvc0) guest-agent loop for `hirsel-os-ctl vm exec` AND framed ACP (`HRACP_*`).
 if [ -c /dev/hvc0 ]; then
   (
     exec 3<>/dev/hvc0
     stty raw -echo <&3 2>/dev/null || true
+    ACP_IN="/tmp/acp.in"
+    ACP_OUT="/tmp/acp.out"
+    rm -f "$ACP_IN" "$ACP_OUT"
     while IFS= read -r line <&3; do
       case "$line" in
         HREXEC\ *)
@@ -71,6 +74,26 @@ if [ -c /dev/hvc0 ]; then
           rc=$?
           b64out="$(printf '%s' "$out" | base64 | tr -d '\n')"
           printf 'HRDONE %d %s\n' "$rc" "$b64out" >&3
+          ;;
+        HRACP_START\ *)
+          prov="${line#HRACP_START }"
+          rm -f "$ACP_IN" "$ACP_OUT"
+          mkfifo "$ACP_IN" "$ACP_OUT" 2>/dev/null || true
+          if [ -x /usr/local/bin/acp-supervisor.sh ]; then
+            ( /usr/local/bin/acp-supervisor.sh "$prov" <"$ACP_IN" >"$ACP_OUT" 2>/tmp/acp-sup.err ) &
+            (
+              while IFS= read -r resp <"$ACP_OUT"; do
+                b64r="$(printf '%s' "$resp" | base64 | tr -d '\n')"
+                printf 'HRACP_RX %s\n' "$b64r" >&3
+              done
+            ) &
+          fi
+          ;;
+        HRACP_TX\ *)
+          if [ -p "$ACP_IN" ]; then
+            b64msg="${line#HRACP_TX }"
+            printf '%s\n' "$(printf '%s' "$b64msg" | base64 -d 2>/dev/null)" >"$ACP_IN"
+          fi
           ;;
       esac
     done

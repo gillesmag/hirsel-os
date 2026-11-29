@@ -1,11 +1,17 @@
-//! Tier-2 Linux 6.1.102 MicroVM host daemon for Hirsel-OS Desktop (`vm-dev` pane).
+//! Tier-2 Linux MicroVM host daemon for Hirsel-OS Desktop (`vm-dev` & ACP provider MicroVMs
+//! `vm-codex`, `vm-claude`, `vm-antigravity` on both `x86_64-unknown-fuchsia` and
+//! `aarch64-unknown-fuchsia`).
 //!
-//! Spawned by `hirsel_shell` with:
+//! Spawned by `hirsel_shell` or `hirsel_acp` with:
 //!   - PA_USER0[0]: fuchsia.kernel.HypervisorResource handle
 //!   - PA_USER0[1]: fuchsia.kernel.VmexResource handle
-//!   - /pkg: read-only package dir containing `data/vm/vmlinux.stripped` & `data/vm/initramfs-ssh.cpio`
-//!   - /data: optional persistent Fxfs storage dir for `vm-dev.img` (16 MiB ext2 volume -> /mnt/data)
-//!   - stdin/stdout: newline-delimited host <-> VM control protocol (`EXEC`, `STDIN`, `STOP` / `LOG`, `READY`, `EXEC_RES`)
+//!   - /pkg: read-only package dir containing Linux kernel & initramfs
+//!   - /data: persistent Fxfs storage dir for `/data/<vm-name>.img` -> `/mnt/data`
+//!   - stdin/stdout: framed host <-> VM control protocol:
+//!       • `EXEC`, `STDIN`, `STOP` / `LOG`, `READY`, `EXEC_RES`
+//!       • `ACP_START <provider>`, `ACP_TX <b64>` / `ACP_RX <b64>` (native ACP over `/dev/hvc0`)
+//!       • `EGRESS_REQ`/`EGRESS_RES` + `TUNNEL_OPEN`/`TUNNEL_OK`/`TUNNEL_TX`/`TUNNEL_RX`/`TUNNEL_CLOSE`
+//!         (zero-`/svc` capability-gated `10.0.3.1:7781` HTTP + HTTPS CONNECT proxy -> FIDL `egress_gw.cm`)
 
 #[cfg(target_os = "fuchsia")]
 mod fuchsia_impl {
@@ -44,13 +50,28 @@ mod fuchsia_impl {
         buf.len() >= hdr_end + content_len
     }
 
+    fn parse_connect_target(buf: &[u8]) -> Option<(String, u16)> {
+        let pos = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let first = String::from_utf8_lossy(&buf[..pos]).lines().next()?.to_string();
+        let mut parts = first.split_whitespace();
+        if !parts.next()?.eq_ignore_ascii_case("CONNECT") {
+            return None;
+        }
+        let authority = parts.next()?;
+        let (host, port_s) = authority.split_once(':')?;
+        let port = port_s.parse::<u16>().ok()?;
+        Some((host.to_string(), port))
+    }
+
     struct BridgeNetDev {
         ch: Arc<VirtioNetChannel>,
         rx_buf: VecDeque<Vec<u8>>,
     }
     struct BridgeRx(Vec<u8>);
     impl RxToken for BridgeRx {
-        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) }
+        fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+            f(&self.0)
+        }
     }
     struct BridgeTx(Arc<VirtioNetChannel>);
     impl TxToken for BridgeTx {
@@ -80,13 +101,23 @@ mod fuchsia_impl {
         }
     }
 
-    /// Zero-/svc capability-gated virtio-net gateway (10.0.3.1:7781):
-    /// Relays Linux guest HTTP requests strictly over stdin/stdout pipe to hirsel_shell -> FIDL egress_gw.cm!
+    #[derive(Default)]
+    struct TunnelInbox {
+        ready: bool,
+        denied: Option<(u16, String)>,
+        rx_chunks: VecDeque<Vec<u8>>,
+        closed: bool,
+    }
+
+    /// Zero-/svc capability-gated virtio-net gateway (`10.0.3.1:7781`):
+    /// Relays guest HTTP requests (`EGRESS_REQ`) AND allowlisted `HTTP CONNECT` tunnels
+    /// (`TUNNEL_OPEN`/`TUNNEL_TX`/`TUNNEL_RX`) strictly over stdin/stdout pipe -> FIDL `egress_gw.cm`!
     fn spawn_egress_net_bridge(
         ch: Arc<VirtioNetChannel>,
         ctrl: Arc<ManagedVmControl>,
         out: Arc<Mutex<std::io::Stdout>>,
         egress_replies: Arc<Mutex<HashMap<u64, Vec<u8>>>>,
+        tunnel_inboxes: Arc<Mutex<HashMap<u64, TunnelInbox>>>,
     ) {
         thread::spawn(move || {
             let mut dev = BridgeNetDev { ch: Arc::clone(&ch), rx_buf: VecDeque::new() };
@@ -101,8 +132,15 @@ mod fuchsia_impl {
                 let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::new(10, 0, 3, 1)), 24));
             });
 
+            enum SlotMode {
+                Http,
+                TunnelOpening(u64),
+                TunnelActive(u64),
+            }
+
             struct ConnSlot {
                 handle: smoltcp::iface::SocketHandle,
+                mode: SlotMode,
                 in_flight_id: Option<u64>,
                 req_buf: Vec<u8>,
                 resp_buf: Vec<u8>,
@@ -110,15 +148,16 @@ mod fuchsia_impl {
             }
 
             let mut sockets = SocketSet::new(vec![]);
-            let mut slots = Vec::with_capacity(4);
-            for _ in 0..4 {
-                let tcp_rx = TcpSocketBuffer::new(vec![0u8; 16384]);
-                let tcp_tx = TcpSocketBuffer::new(vec![0u8; 16384]);
+            let mut slots = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let tcp_rx = TcpSocketBuffer::new(vec![0u8; 32768]);
+                let tcp_tx = TcpSocketBuffer::new(vec![0u8; 32768]);
                 let mut sock = TcpSocket::new(tcp_rx, tcp_tx);
                 let _ = sock.listen(7781);
                 let handle = sockets.add(sock);
                 slots.push(ConnSlot {
                     handle,
+                    mode: SlotMode::Http,
                     in_flight_id: None,
                     req_buf: Vec::new(),
                     resp_buf: Vec::new(),
@@ -140,46 +179,129 @@ mod fuchsia_impl {
                 for slot in &mut slots {
                     let sock = sockets.get_mut::<TcpSocket>(slot.handle);
                     if sock.is_active() {
-                        if slot.in_flight_id.is_none() && !slot.resp_ready && sock.can_recv() {
-                            if let Ok(n) = sock.recv_slice(&mut tmp) {
-                                if n > 0 {
-                                    slot.req_buf.extend_from_slice(&tmp[..n]);
-                                    did_work = true;
+                        match slot.mode {
+                            SlotMode::Http => {
+                                if slot.in_flight_id.is_none() && !slot.resp_ready && sock.can_recv()
+                                {
+                                    if let Ok(n) = sock.recv_slice(&mut tmp) {
+                                        if n > 0 {
+                                            slot.req_buf.extend_from_slice(&tmp[..n]);
+                                            did_work = true;
+                                        }
+                                    }
+                                    if let Some((host, port)) = parse_connect_target(&slot.req_buf) {
+                                        let tid = next_req_id;
+                                        next_req_id += 1;
+                                        slot.req_buf.clear();
+                                        if let Ok(mut map) = tunnel_inboxes.lock() {
+                                            map.insert(tid, TunnelInbox::default());
+                                        }
+                                        emit_line(&out, &format!("TUNNEL_OPEN {tid} {host} {port}"));
+                                        slot.mode = SlotMode::TunnelOpening(tid);
+                                        did_work = true;
+                                    } else if http_request_complete(&slot.req_buf) {
+                                        let id = next_req_id;
+                                        next_req_id += 1;
+                                        let b64 = b64_encode(&slot.req_buf);
+                                        slot.req_buf.clear();
+                                        emit_line(&out, &format!("EGRESS_REQ {id} {b64}"));
+                                        slot.in_flight_id = Some(id);
+                                        did_work = true;
+                                    }
+                                }
+                                if let Some(id) = slot.in_flight_id {
+                                    if let Ok(mut map) = egress_replies.lock() {
+                                        if let Some(bytes) = map.remove(&id) {
+                                            slot.resp_buf = bytes;
+                                            slot.resp_ready = true;
+                                            slot.in_flight_id = None;
+                                            did_work = true;
+                                        }
+                                    }
+                                }
+                                if slot.resp_ready && !slot.resp_buf.is_empty() && sock.can_send() {
+                                    if let Ok(n) = sock.send_slice(&slot.resp_buf) {
+                                        if n > 0 {
+                                            slot.resp_buf.drain(..n);
+                                            did_work = true;
+                                        }
+                                    }
+                                }
+                                if slot.resp_ready && slot.resp_buf.is_empty() {
+                                    sock.close();
+                                    slot.resp_ready = false;
                                 }
                             }
-                            if http_request_complete(&slot.req_buf) {
-                                let id = next_req_id;
-                                next_req_id += 1;
-                                let b64 = b64_encode(&slot.req_buf);
-                                slot.req_buf.clear();
-                                emit_line(&out, &format!("EGRESS_REQ {id} {b64}"));
-                                slot.in_flight_id = Some(id);
-                                did_work = true;
-                            }
-                        }
-                        if let Some(id) = slot.in_flight_id {
-                            if let Ok(mut map) = egress_replies.lock() {
-                                if let Some(bytes) = map.remove(&id) {
-                                    slot.resp_buf = bytes;
+                            SlotMode::TunnelOpening(tid) => {
+                                let (ready, denied) = tunnel_inboxes
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| {
+                                        m.get(&tid).map(|b| (b.ready, b.denied.clone()))
+                                    })
+                                    .unwrap_or((false, None));
+                                if ready {
+                                    slot.resp_buf = b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec();
+                                    slot.mode = SlotMode::TunnelActive(tid);
+                                    did_work = true;
+                                } else if let Some((code, msg)) = denied {
+                                    slot.resp_buf = format!(
+                                        "HTTP/1.1 {code} Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                                        msg.len()
+                                    )
+                                    .into_bytes();
                                     slot.resp_ready = true;
-                                    slot.in_flight_id = None;
+                                    slot.mode = SlotMode::Http;
+                                    if let Ok(mut m) = tunnel_inboxes.lock() {
+                                        m.remove(&tid);
+                                    }
                                     did_work = true;
                                 }
                             }
-                        }
-                        if slot.resp_ready && !slot.resp_buf.is_empty() && sock.can_send() {
-                            if let Ok(n) = sock.send_slice(&slot.resp_buf) {
-                                if n > 0 {
-                                    slot.resp_buf.drain(..n);
-                                    did_work = true;
+                            SlotMode::TunnelActive(tid) => {
+                                if sock.can_recv() {
+                                    if let Ok(n) = sock.recv_slice(&mut tmp) {
+                                        if n > 0 {
+                                            emit_line(
+                                                &out,
+                                                &format!("TUNNEL_TX {tid} {}", b64_encode(&tmp[..n])),
+                                            );
+                                            did_work = true;
+                                        }
+                                    }
+                                }
+                                let mut should_close = false;
+                                if let Ok(mut m) = tunnel_inboxes.lock() {
+                                    if let Some(box_st) = m.get_mut(&tid) {
+                                        while let Some(c) = box_st.rx_chunks.pop_front() {
+                                            slot.resp_buf.extend_from_slice(&c);
+                                            did_work = true;
+                                        }
+                                        should_close = box_st.closed;
+                                    }
+                                }
+                                if !slot.resp_buf.is_empty() && sock.can_send() {
+                                    if let Ok(n) = sock.send_slice(&slot.resp_buf) {
+                                        if n > 0 {
+                                            slot.resp_buf.drain(..n);
+                                            did_work = true;
+                                        }
+                                    }
+                                }
+                                if should_close && slot.resp_buf.is_empty() {
+                                    sock.close();
                                 }
                             }
-                        }
-                        if slot.resp_ready && slot.resp_buf.is_empty() {
-                            sock.close();
-                            slot.resp_ready = false;
                         }
                     } else {
+                        if let SlotMode::TunnelOpening(tid) | SlotMode::TunnelActive(tid) = slot.mode
+                        {
+                            emit_line(&out, &format!("TUNNEL_CLOSE {tid}"));
+                            if let Ok(mut m) = tunnel_inboxes.lock() {
+                                m.remove(&tid);
+                            }
+                        }
+                        slot.mode = SlotMode::Http;
                         slot.in_flight_id = None;
                         slot.req_buf.clear();
                         slot.resp_buf.clear();
@@ -230,22 +352,14 @@ mod fuchsia_impl {
 
         fn read_sectors(&mut self, sector: u64, dst: &mut [u8]) -> Result<(), String> {
             let off = sector.saturating_mul(BLK_SECTOR_SIZE as u64);
-            self.file
-                .seek(SeekFrom::Start(off))
-                .map_err(|e| format!("seek: {e}"))?;
-            self.file
-                .read_exact(dst)
-                .map_err(|e| format!("read: {e}"))
+            self.file.seek(SeekFrom::Start(off)).map_err(|e| format!("seek: {e}"))?;
+            self.file.read_exact(dst).map_err(|e| format!("read: {e}"))
         }
 
         fn write_sectors(&mut self, sector: u64, src: &[u8]) -> Result<(), String> {
             let off = sector.saturating_mul(BLK_SECTOR_SIZE as u64);
-            self.file
-                .seek(SeekFrom::Start(off))
-                .map_err(|e| format!("seek: {e}"))?;
-            self.file
-                .write_all(src)
-                .map_err(|e| format!("write: {e}"))
+            self.file.seek(SeekFrom::Start(off)).map_err(|e| format!("seek: {e}"))?;
+            self.file.write_all(src).map_err(|e| format!("write: {e}"))
         }
 
         fn flush(&mut self) -> Result<(), String> {
@@ -331,46 +445,62 @@ mod fuchsia_impl {
             ));
         }
 
-        let kernel = std::fs::read("/pkg/data/vm/vmlinux.stripped")
-            .map_err(|e| format!("read /pkg/data/vm/vmlinux.stripped: {e}"))?;
+        #[cfg(target_arch = "aarch64")]
+        let (kernel_path, console_arg) = ("/pkg/data/vm/Image", "console=ttyAMA0");
+        #[cfg(not(target_arch = "aarch64"))]
+        let (kernel_path, console_arg) = ("/pkg/data/vm/vmlinux.stripped", "console=ttyS0");
+
+        let kernel = std::fs::read(kernel_path)
+            .map_err(|e| format!("read {kernel_path} (bundle guest kernel for {}): {e}", std::env::consts::ARCH))?;
         let initrd = std::fs::read("/pkg/data/vm/initramfs-ssh.cpio")
             .map_err(|e| format!("read /pkg/data/vm/initramfs-ssh.cpio: {e}"))?;
 
         let vm_name = std::env::args()
             .nth(1)
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
             .unwrap_or_else(|| "vm-dev".to_string());
         let disk_path = format!("/data/{vm_name}.img");
         let blk_backend: Arc<Mutex<dyn VmBlockBackend>> =
             match FileBlockBackend::open_or_create(&disk_path, 64 * 1024 * 1024) {
                 Ok(fb) => {
-                    emit_log(&format!("[hirsel-vm-host] attached persistent 64 MiB sparse Fxfs disk {disk_path} -> /dev/vda"));
+                    emit_log(&format!(
+                        "[hirsel-vm-host] attached persistent 64 MiB Fxfs disk {disk_path} -> /dev/vda"
+                    ));
                     Arc::new(Mutex::new(fb))
                 }
                 Err(e) => {
-                    emit_log(&format!("[hirsel-vm-host] /data unavailable ({e}), using 8 MiB RAM disk"));
+                    emit_log(&format!(
+                        "[hirsel-vm-host] /data unavailable ({e}), using 8 MiB RAM disk"
+                    ));
                     Arc::new(Mutex::new(MemBlockBackend::new(vec![0u8; 8 * 1024 * 1024])))
                 }
             };
 
         emit_log(&format!(
-            "[hirsel-vm-host] booting Linux 6.1.102 (kernel={} KiB, initrd={} KiB, 2 vCPUs, 128 MiB RAM, AMD-SVM/NPT)",
+            "[hirsel-vm-host] booting Linux ({}, kernel={} KiB, initrd={} KiB, 2 vCPUs, 128 MiB RAM)",
+            std::env::consts::ARCH,
             kernel.len() / 1024,
             initrd.len() / 1024,
         ));
 
         let net_ch = VirtioNetChannel::new();
         let egress_replies: Arc<Mutex<HashMap<u64, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let tunnel_inboxes: Arc<Mutex<HashMap<u64, TunnelInbox>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let ctrl = ManagedVmControl::new(Some(Arc::clone(&net_ch)));
         spawn_egress_net_bridge(
             Arc::clone(&net_ch),
             Arc::clone(&ctrl),
             Arc::clone(&out),
             Arc::clone(&egress_replies),
+            Arc::clone(&tunnel_inboxes),
         );
-        emit_log("[hirsel-vm-host] attached zero-/svc capability-gated virtio-net eth0 (10.0.3.2 -> pipe -> FIDL egress_gw.cm)");
+        emit_log("[hirsel-vm-host] attached zero-/svc capability-gated virtio-net eth0 (10.0.3.2 -> pipe -> FIDL egress_gw.cm + CONNECT)");
 
-        // Background thread: stream guest COM1 console output to hirsel_shell and detect READY.
+        // Background thread: stream guest serial console output to parent and detect READY.
         let ctrl_log = Arc::clone(&ctrl);
         let out_log = Arc::clone(&out);
         thread::spawn(move || {
@@ -383,7 +513,8 @@ mod fuchsia_impl {
                     offset = next;
                     for b in chunk {
                         if b == b'\n' {
-                            let line = String::from_utf8_lossy(&partial).trim_end_matches('\r').to_string();
+                            let line =
+                                String::from_utf8_lossy(&partial).trim_end_matches('\r').to_string();
                             partial.clear();
                             if !line.is_empty() {
                                 emit_line(&out_log, &format!("LOG {}", b64_encode(line.as_bytes())));
@@ -406,10 +537,38 @@ mod fuchsia_impl {
             }
         });
 
-        // Background thread: read commands from hirsel_shell on stdin.
+        // Dedicated demux reader on /dev/hvc0: routes both `HRDONE` (for EXEC) and `HRACP_RX` (for ACP)!
+        let pending_exec_ids: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let ctrl_hvc = Arc::clone(&ctrl);
+        let out_hvc = Arc::clone(&out);
+        let exec_q_hvc = Arc::clone(&pending_exec_ids);
+        thread::spawn(move || {
+            let ch = &ctrl_hvc.console_channel;
+            while !ctrl_hvc.is_stop_requested() {
+                if let Some(resp) = ch.host_try_read_line() {
+                    if let Some(done) = resp.strip_prefix("HRDONE ") {
+                        let (rc_s, b64_out) = done.split_once(' ').unwrap_or((done, ""));
+                        let id = exec_q_hvc
+                            .lock()
+                            .ok()
+                            .and_then(|mut q| q.pop_front())
+                            .unwrap_or_else(|| "0".to_string());
+                        emit_line(&out_hvc, &format!("EXEC_RES {id} {} {}", rc_s.trim(), b64_out.trim()));
+                    } else if let Some(b64_acp) = resp.strip_prefix("HRACP_RX ") {
+                        emit_line(&out_hvc, &format!("ACP_RX {}", b64_acp.trim()));
+                    }
+                } else {
+                    let now = unsafe { zx_clock_get_monotonic() };
+                    unsafe { zx_nanosleep(now.saturating_add(3_000_000)) };
+                }
+            }
+        });
+
+        // Background thread: read commands from parent (`hirsel_shell` or `hirsel_acp`) on stdin.
         let ctrl_cmd = Arc::clone(&ctrl);
-        let out_cmd = Arc::clone(&out);
         let replies_cmd = Arc::clone(&egress_replies);
+        let tunnels_cmd = Arc::clone(&tunnel_inboxes);
+        let exec_q_cmd = Arc::clone(&pending_exec_ids);
         thread::spawn(move || {
             let stdin = std::io::stdin();
             let reader = BufReader::new(stdin.lock());
@@ -432,6 +591,56 @@ mod fuchsia_impl {
                     }
                     continue;
                 }
+                if let Some(rest) = trimmed.strip_prefix("TUNNEL_OK ") {
+                    if let Ok(tid) = rest.trim().parse::<u64>() {
+                        if let Ok(mut m) = tunnels_cmd.lock() {
+                            if let Some(b) = m.get_mut(&tid) {
+                                b.ready = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("TUNNEL_ERR ") {
+                    let mut parts = rest.splitn(3, ' ');
+                    if let (Some(tid_s), Some(code_s), Some(b64)) =
+                        (parts.next(), parts.next(), parts.next())
+                    {
+                        if let (Ok(tid), Ok(code)) = (tid_s.parse::<u64>(), code_s.parse::<u16>()) {
+                            let msg = String::from_utf8_lossy(&b64_decode(b64)).to_string();
+                            if let Ok(mut m) = tunnels_cmd.lock() {
+                                if let Some(b) = m.get_mut(&tid) {
+                                    b.denied = Some((code, msg));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("TUNNEL_RX ") {
+                    let mut parts = rest.splitn(2, ' ');
+                    if let (Some(tid_s), Some(b64)) = (parts.next(), parts.next()) {
+                        if let Ok(tid) = tid_s.parse::<u64>() {
+                            let bytes = b64_decode(b64);
+                            if let Ok(mut m) = tunnels_cmd.lock() {
+                                if let Some(b) = m.get_mut(&tid) {
+                                    b.rx_chunks.push_back(bytes);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("TUNNEL_CLOSE ") {
+                    if let Ok(tid) = rest.trim().parse::<u64>() {
+                        if let Ok(mut m) = tunnels_cmd.lock() {
+                            if let Some(b) = m.get_mut(&tid) {
+                                b.closed = true;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if let Some(rest) = trimmed.strip_prefix("STDIN ") {
                     let bytes = b64_decode(rest);
                     if !bytes.is_empty() {
@@ -439,45 +648,31 @@ mod fuchsia_impl {
                     }
                     continue;
                 }
+                if let Some(prov) = trimmed.strip_prefix("ACP_START ") {
+                    let req = format!("HRACP_START {}\n", prov.trim());
+                    ctrl_cmd.console_channel.host_write(req.as_bytes());
+                    continue;
+                }
+                if let Some(b64) = trimmed.strip_prefix("ACP_TX ") {
+                    let req = format!("HRACP_TX {}\n", b64.trim());
+                    ctrl_cmd.console_channel.host_write(req.as_bytes());
+                    continue;
+                }
                 if let Some(rest) = trimmed.strip_prefix("EXEC ") {
                     let mut parts = rest.splitn(2, ' ');
                     let id = parts.next().unwrap_or("0").to_string();
                     let b64_cmd = parts.next().unwrap_or("").to_string();
-                    let ctrl_exec = Arc::clone(&ctrl_cmd);
-                    let out_exec = Arc::clone(&out_cmd);
-                    thread::spawn(move || {
-                        let ch = &ctrl_exec.console_channel;
-                        ch.host_clear_rx();
-                        let req = format!("HREXEC {b64_cmd}\n");
-                        ch.host_write(req.as_bytes());
-                        let deadline = unsafe { zx_clock_get_monotonic() }.saturating_add(15_000_000_000);
-                        let mut replied = false;
-                        loop {
-                            if let Some(resp) = ch.host_try_read_line() {
-                                if let Some(done) = resp.strip_prefix("HRDONE ") {
-                                    let (rc_s, b64_out) = done.split_once(' ').unwrap_or((done, ""));
-                                    emit_line(&out_exec, &format!("EXEC_RES {id} {} {}", rc_s.trim(), b64_out.trim()));
-                                    replied = true;
-                                    break;
-                                }
-                            }
-                            let now = unsafe { zx_clock_get_monotonic() };
-                            if now >= deadline || ctrl_exec.is_stop_requested() {
-                                break;
-                            }
-                            unsafe { zx_nanosleep(now.saturating_add(5_000_000)) };
-                        }
-                        if !replied {
-                            let msg = b64_encode(b"vm-dev exec timed out waiting for /dev/hvc0");
-                            emit_line(&out_exec, &format!("EXEC_RES {id} -1 {msg}"));
-                        }
-                    });
+                    if let Ok(mut q) = exec_q_cmd.lock() {
+                        q.push_back(id);
+                    }
+                    let req = format!("HREXEC {b64_cmd}\n");
+                    ctrl_cmd.console_channel.host_write(req.as_bytes());
                 }
             }
         });
 
         let cmdline = format!(
-            "console=ttyS0 reboot=k panic=1 pci=off nomodules hirsel.name={vm_name} hirsel.ip=10.0.3.2/24 hirsel.gw=10.0.3.1"
+            "{console_arg} reboot=k panic=1 pci=off nomodules hirsel.name={vm_name} hirsel.ip=10.0.3.2/24 hirsel.gw=10.0.3.1"
         );
         let report = hirsel_vmm::run_managed_linux_vm(
             hyp_res,
@@ -506,7 +701,7 @@ fn main() {
     }
     #[cfg(not(target_os = "fuchsia"))]
     {
-        eprintln!("hirsel-vm-host runs on x86_64-unknown-fuchsia");
+        eprintln!("hirsel-vm-host runs on x86_64-unknown-fuchsia and aarch64-unknown-fuchsia");
         std::process::exit(1);
     }
 }

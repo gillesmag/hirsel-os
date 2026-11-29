@@ -97,6 +97,7 @@ pub struct TreeInputs<'a> {
     pub untrusted_origin: &'a str,
     pub powerbox_toast: &'a str,
     pub settings_json: Value,
+    pub acp_json: Value,
 }
 
 fn phys_rect(r: &RectJson, scale: f64) -> Value {
@@ -363,6 +364,7 @@ pub fn build_os_tree(inp: &TreeInputs<'_>) -> Value {
             },
             "settings": inp.settings_json,
             "live_apps": inp.app_registry.summary_list(),
+            "acp": inp.acp_json,
             "system": {
                 "room": plan.room,
                 "theme": inp.active_theme,
@@ -442,6 +444,22 @@ pub fn encode_hirsel_stdin(inp: &TreeInputs<'_>, tree: &Value) -> String {
         out.push_str(&format!("top_proc_rss_mb={top_proc_rss}\n"));
         out.push_str(&format!("card_count={}\n", inp.board.cards.len()));
         out.push_str(&format!("shell_defs_count={}\n", inp.shell.defs.len()));
+        let acp_summary = inp.acp_json["providers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| {
+                        format!(
+                            "{}:{}",
+                            p["id"].as_str().unwrap_or("?"),
+                            p["active_backend"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| "none".to_string());
+        out.push_str(&format!("acp_providers={acp_summary}\n"));
     }
     out.push_str("---JSON---\n");
     out.push_str(&tree.to_string());

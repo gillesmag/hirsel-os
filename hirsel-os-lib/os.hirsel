@@ -340,3 +340,29 @@ pub fn app_update(mut ctx: OsCtx, app: String, source: String) waits {
 
 pub fn app_rollback(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "app_rollback", "app", app) }
 pub fn app_run(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "app_run", "app", app) }
+
+// Native OS ACP Layer & Tiered Token Broker controls (`hirsel_acp.cm`)
+pub fn ai_providers(ctx: OsCtx) -> String { field(ctx, "acp_providers") }
+
+pub fn ai_complete(mut ctx: OsCtx, tier: String, prompt: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"ai_complete\",\"tier\":\"")
+    string.push(mut line, json_escape(tier))
+    string.push(mut line, "\",\"prompt\":\"")
+    string.push(mut line, json_escape(prompt))
+    string.push(mut line, "\"}")
+    emit_raw(mut ctx, take line)
+}
+
+pub fn ai_card(mut ctx: OsCtx, tier: String, title: String, prompt: String) waits {
+    let mut line = string.from("@HIRSEL_OP {\"op\":\"ai_card\",\"tier\":\"")
+    string.push(mut line, json_escape(tier))
+    string.push(mut line, "\",\"title\":\"")
+    string.push(mut line, json_escape(title))
+    string.push(mut line, "\",\"prompt\":\"")
+    string.push(mut line, json_escape(prompt))
+    string.push(mut line, "\"}")
+    emit_raw(mut ctx, take line)
+}
+
+pub fn acp_boot(mut ctx: OsCtx, provider: String) waits { emit_op_str(mut ctx, "acp_boot", "provider", provider) }
+pub fn acp_stop(mut ctx: OsCtx, provider: String) waits { emit_op_str(mut ctx, "acp_stop", "provider", provider) }

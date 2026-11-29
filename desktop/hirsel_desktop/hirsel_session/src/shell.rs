@@ -69,6 +69,8 @@ pub enum ShellBuiltin {
     Js { code: String },
     Agent { goal: String },
     Vm { cmd: String },
+    Acp { sub: String, arg: String },
+    Ask { tier: String, prompt: String },
     Echo { text: String },
     Unknown { name: String },
 }
@@ -444,6 +446,24 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
                 "Audit Hirsel-OS workstation".to_string()
             },
         },
+        "acp" => {
+            let sub = toks.get(1).cloned().unwrap_or_else(|| "providers".to_string());
+            let arg = if toks.len() > 2 { toks[2..].join(" ") } else { String::new() };
+            ShellBuiltin::Acp { sub, arg }
+        }
+        "ask" => {
+            if toks.get(1).map(|s| s.as_str()) == Some("--tier") && toks.len() >= 4 {
+                ShellBuiltin::Ask {
+                    tier: toks[2].clone(),
+                    prompt: toks[3..].join(" "),
+                }
+            } else {
+                ShellBuiltin::Ask {
+                    tier: "balanced".to_string(),
+                    prompt: if toks.len() > 1 { toks[1..].join(" ") } else { String::new() },
+                }
+            }
+        }
         "echo" => ShellBuiltin::Echo {
             text: if toks.len() > 1 { toks[1..].join(" ") } else { String::new() },
         },

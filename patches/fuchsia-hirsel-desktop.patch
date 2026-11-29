@@ -62,21 +62,23 @@ diff --git a/src/security/policy/component_manager_policy_eng.json5 b/src/securi
 index 3af14dec218..cb30407c004 100644
 --- a/src/security/policy/component_manager_policy_eng.json5
 +++ b/src/security/policy/component_manager_policy_eng.json5
-@@ -96,6 +96,7 @@
+@@ -96,6 +96,8 @@
                      "/toolbox",
                      "/core/testing/vfs-compliance-tests:**",
                      "/core/testing/starnix_test_runners/starnix_test_runner/interactive-guest/**",
 +                    "/core/session-manager/session:session/hirsel_shell",
++                    "/core/session-manager/session:session/hirsel_acp",
                  ],
              },
              {
-@@ -238,6 +239,9 @@
+@@ -238,6 +240,10 @@
  
                      // This protocol is used by console-launcher to run tests in bringup builds.
                      "/bootstrap/console-launcher",
 +
-+                    // Hirsel-OS Desktop hosts Native Chromium 160 WebEngine (V8 JIT / Wasm).
++                    // Hirsel-OS Desktop hosts Native Chromium 160 WebEngine (V8 JIT / Wasm) and per-provider ACP MicroVMs.
 +                    "/core/session-manager/session:session/hirsel_shell",
++                    "/core/session-manager/session:session/hirsel_acp",
                  ],
              },
              {

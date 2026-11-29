@@ -34,6 +34,8 @@
                 "fuchsia.ui.input3.Keyboard",
                 "fuchsia.web.ContextProvider",
                 "fuchsia.hirsel.egress.Gateway",
+                "fuchsia.hirsel.acp.Bus",
+                "fuchsia.hirsel.acp.TokenBroker",
             ],
         },
         {
