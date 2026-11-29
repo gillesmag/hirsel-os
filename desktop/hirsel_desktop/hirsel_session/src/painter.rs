@@ -731,6 +731,14 @@ pub fn paint_web_origin_bar(c: &mut Canvas<'_>, theme: &str, origin: &str, focus
     }
 }
 
+/// Compute the exact number of Fragment Mono character columns that fit inside
+/// a System Shell pane of logical pixel width `pane_w`.
+pub fn shell_cols_for_width(pane_w: u32) -> usize {
+    let usable = (pane_w as usize).saturating_sub(28);
+    let cell_10 = (FONT_MONO.measure_width("MMMMMMMMMM") as usize).max(10);
+    ((usable * 10) / cell_10).clamp(32, 240)
+}
+
 /// Structured Hirsel System Shell (`hirsel-sh`) Flatland split pane with optional Linux `vm-dev` passthrough.
 pub fn paint_shell_pane(
     c: &mut Canvas<'_>,

@@ -1453,10 +1453,12 @@ pub fn spawn_ssh_server(
 async fn exec_via_shell(
     tx: &mut mpsc::UnboundedSender<ShellMsg>,
     cmd: &str,
+    cols: Option<usize>,
 ) -> Result<crate::shell::ShellExecResponse> {
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.unbounded_send(ShellMsg::ShellExec {
         cmd: cmd.to_string(),
+        cols,
         reply: Some(reply_tx),
     })
     .map_err(|_| anyhow!("shell dispatch channel closed"))?;
@@ -1507,6 +1509,8 @@ async fn handle_ssh_conn(
     let mut peer_channel: Option<u32> = None;
     let mut remote_max_pkt: u32 = LOCAL_MAX_PACKET;
     let mut pty_enabled = false;
+    let mut pty_cols: usize = 120;
+    let mut _pty_rows: usize = 24;
     let mut shell_started = false;
     let mut editor = LineEditor::new(false);
 
@@ -1563,6 +1567,19 @@ async fn handle_ssh_conn(
                     "pty-req" => {
                         pty_enabled = true;
                         editor.pty = true;
+                        // RFC 4254 §6.2: string TERM, uint32 width_chars, uint32 height_rows, ...
+                        if let Ok(_term) = r.read_string() {
+                            if let Ok(w) = r.read_u32() {
+                                if w > 0 {
+                                    pty_cols = (w as usize).clamp(32, 320);
+                                }
+                            }
+                            if let Ok(h) = r.read_u32() {
+                                if h > 0 {
+                                    _pty_rows = (h as usize).clamp(8, 200);
+                                }
+                            }
+                        }
                         if want_reply {
                             let mut ok = Vec::with_capacity(5);
                             ok.push(SSH_MSG_CHANNEL_SUCCESS);
@@ -1570,7 +1587,26 @@ async fn handle_ssh_conn(
                             conn.send_packet(&ok).await?;
                         }
                     }
-                    "window-change" | "env" => {
+                    "window-change" => {
+                        // RFC 4254 §6.7: uint32 width_chars, uint32 height_rows, ...
+                        if let Ok(w) = r.read_u32() {
+                            if w > 0 {
+                                pty_cols = (w as usize).clamp(32, 320);
+                            }
+                        }
+                        if let Ok(h) = r.read_u32() {
+                            if h > 0 {
+                                _pty_rows = (h as usize).clamp(8, 200);
+                            }
+                        }
+                        if want_reply {
+                            let mut ok = Vec::with_capacity(5);
+                            ok.push(SSH_MSG_CHANNEL_SUCCESS);
+                            put_u32(&mut ok, pch);
+                            conn.send_packet(&ok).await?;
+                        }
+                    }
+                    "env" => {
                         if want_reply {
                             let mut ok = Vec::with_capacity(5);
                             ok.push(SSH_MSG_CHANNEL_SUCCESS);
@@ -1589,7 +1625,7 @@ async fn handle_ssh_conn(
                         let _ = tx.unbounded_send(ShellMsg::AuditEvent {
                             entry: format!("ssh EXEC {user}: {cmd}"),
                         });
-                        let res = exec_via_shell(&mut tx, &cmd).await?;
+                        let res = exec_via_shell(&mut tx, &cmd, Some(pty_cols)).await?;
                         let mut out = format_ssh_output(&res.table, pty_enabled);
                         if !out.is_empty() && !out.ends_with('\n') {
                             out.push_str(if pty_enabled { "\r\n" } else { "\n" });
@@ -1721,14 +1757,14 @@ async fn handle_ssh_conn(
                                 return Ok(());
                             }
                             if !editor.repl_active && cmd == "clear" && pty_enabled {
-                                let _ = exec_via_shell(&mut tx, "clear").await;
+                                let _ = exec_via_shell(&mut tx, "clear", Some(pty_cols)).await;
                                 let out = format!("\x1b[2J\x1b[H{}", editor.prompt_str());
                                 conn.send_channel_data(pch, remote_max_pkt, out.as_bytes())
                                     .await?;
                                 continue;
                             }
 
-                            let res = exec_via_shell(&mut tx, &cmd).await?;
+                            let res = exec_via_shell(&mut tx, &cmd, Some(pty_cols)).await?;
                             editor.repl_active = res.repl_active;
                             let mut out = String::new();
                             if !res.table.is_empty() {

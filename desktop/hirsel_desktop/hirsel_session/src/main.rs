@@ -293,6 +293,7 @@ enum ShellMsg {
     },
     ShellExec {
         cmd: String,
+        cols: Option<usize>,
         reply: Option<oneshot::Sender<ShellExecResponse>>,
     },
     GetOsTree {
@@ -1388,6 +1389,8 @@ impl HirselShell {
             let cols = (rw.saturating_sub(32) / 8).max(24) as usize;
             let rows = (rh.saturating_sub(84) / 15).max(8) as usize;
             self.dev_vt.resize(cols, rows);
+            let shell_cols = painter::shell_cols_for_width(rw);
+            self.shell_state.reflow_for_cols(shell_cols);
             if let Some(ref surf) = self.dev_surface {
                 surf.paint_with(|c| {
                     painter::paint_shell_pane(c, &plan, &theme, &self.shell_state, self.vm_ready)
@@ -2751,23 +2754,30 @@ impl HirselShell {
     }
 
     async fn exec_shell_cmd(&mut self, raw: &str) -> ShellExecResponse {
+        self.exec_shell_cmd_with_cols(raw, None).await
+    }
+
+    async fn exec_shell_cmd_with_cols(
+        &mut self,
+        raw: &str,
+        cols_override: Option<usize>,
+    ) -> ShellExecResponse {
+        if let Some(ref r) = self.wm.latest.layout.vm_dev {
+            let gui_cols = painter::shell_cols_for_width(r.w.max(64) as u32);
+            self.shell_state.reflow_for_cols(gui_cols);
+        }
+        let target_cols = cols_override.unwrap_or(self.shell_state.current_cols);
         let trimmed = raw.trim();
         self.shell_state.record_history(trimmed);
         let prompt_prefix = if self.repl.active { "repl › " } else { "› " };
-        self.shell_state.push_output(&format!("{prompt_prefix}{trimmed}"));
+        let prompt_line = format!("{prompt_prefix}{trimmed}");
 
         // When interactive Hirsel REPL mode is active, route every typed line directly into the REPL!
         if self.repl.active {
             let val = self.eval_repl_line(trimmed).await;
             let ok = val["ok"].as_bool().unwrap_or(false);
-            let table = shell::format_table(&val, false);
-            if !table.is_empty() {
-                if ok {
-                    self.shell_state.push_output(&table);
-                } else {
-                    self.shell_state.push_output(&format!("err: {table}"));
-                }
-            }
+            let table = shell::format_table_width(&val, false, target_cols);
+            self.shell_state.record_table_block(&prompt_line, val.clone(), false, ok);
             self.shell_state.last_command = trimmed.to_string();
             self.shell_state.last_value = val.clone();
             self.shell_state.last_table = table.clone();
@@ -2787,6 +2797,7 @@ impl HirselShell {
         }
 
         let parsed = shell::parse_line(trimmed, &self.shell_state.defs);
+        let is_clear = matches!(parsed.builtin, ShellBuiltin::Clear);
         let mut ok = true;
         let base_val: serde_json::Value = match parsed.builtin {
             ShellBuiltin::Help => shell::help_value(),
@@ -3403,13 +3414,10 @@ impl HirselShell {
             }
         }
 
-        let table = shell::format_table(&final_val, force_json);
-        if !table.is_empty() {
-            if ok {
-                self.shell_state.push_output(&table);
-            } else {
-                self.shell_state.push_output(&format!("err: {table}"));
-            }
+        let table = shell::format_table_width(&final_val, force_json, target_cols);
+        if !is_clear {
+            self.shell_state
+                .record_table_block(&prompt_line, final_val.clone(), force_json, ok);
         }
         self.shell_state.last_command = parsed.raw.clone();
         self.shell_state.last_value = final_val.clone();
@@ -4233,8 +4241,8 @@ impl HirselShell {
                     "vm_ready": self.vm_ready,
                 }));
             }
-            ShellMsg::ShellExec { cmd, reply } => {
-                let res = self.exec_shell_cmd(&cmd).await;
+            ShellMsg::ShellExec { cmd, cols, reply } => {
+                let res = self.exec_shell_cmd_with_cols(&cmd, cols).await;
                 if let Some(tx) = reply {
                     let _ = tx.send(res);
                 }
@@ -5134,8 +5142,12 @@ async fn handle_http_conn(
                 .and_then(|v| v["cmd"].as_str())
                 .unwrap_or(body)
                 .to_string();
+            let cols = parsed
+                .as_ref()
+                .and_then(|v| v["cols"].as_u64())
+                .map(|c| c as usize);
             let (otx, orx) = oneshot::channel();
-            let _ = tx.unbounded_send(ShellMsg::ShellExec { cmd, reply: Some(otx) });
+            let _ = tx.unbounded_send(ShellMsg::ShellExec { cmd, cols, reply: Some(otx) });
             match orx.await {
                 Ok(res) => ("200 OK", "application/json", serde_json::to_string(&res)?),
                 Err(_) => ("500 Internal Server Error", "application/json", r#"{"ok":false}"#.into()),

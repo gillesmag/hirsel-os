@@ -87,12 +87,25 @@ pub struct ParsedShellLine {
     pub pipeline: Vec<String>,
 }
 
+#[derive(Clone, Debug)]
+pub enum ShellOutputBlock {
+    Text(String),
+    Table {
+        prompt: String,
+        value: Value,
+        force_json: bool,
+        ok: bool,
+    },
+}
+
 pub struct ShellState {
     pub defs: BTreeMap<String, String>,
     pub history: Vec<String>,
     pub history_cursor: Option<usize>,
     pub input: String,
     pub output_lines: Vec<String>,
+    pub blocks: Vec<ShellOutputBlock>,
+    pub current_cols: usize,
     pub last_command: String,
     pub last_value: Value,
     pub last_table: String,
@@ -120,6 +133,8 @@ impl ShellState {
             history_cursor: None,
             input: String::new(),
             output_lines: Vec::new(),
+            blocks: Vec::new(),
+            current_cols: 68,
             last_command: String::new(),
             last_value: json!(null),
             last_table: String::new(),
@@ -141,8 +156,85 @@ impl ShellState {
     }
 
     pub fn push_output(&mut self, text: &str) {
+        self.blocks.push(ShellOutputBlock::Text(text.to_string()));
+        if self.blocks.len() > 64 {
+            let drain = self.blocks.len() - 64;
+            self.blocks.drain(..drain);
+        }
         for line in text.lines() {
             self.output_lines.push(line.to_string());
+        }
+        if self.output_lines.len() > MAX_OUTPUT_LINES {
+            let drain = self.output_lines.len() - MAX_OUTPUT_LINES;
+            self.output_lines.drain(..drain);
+        }
+    }
+
+    pub fn record_table_block(&mut self, prompt: &str, value: Value, force_json: bool, ok: bool) {
+        let formatted = format_table_width(&value, force_json, self.current_cols);
+        self.blocks.push(ShellOutputBlock::Table {
+            prompt: prompt.to_string(),
+            value,
+            force_json,
+            ok,
+        });
+        if self.blocks.len() > 64 {
+            let drain = self.blocks.len() - 64;
+            self.blocks.drain(..drain);
+        }
+        if !prompt.is_empty() {
+            self.output_lines.push(prompt.to_string());
+        }
+        if !formatted.is_empty() {
+            if ok {
+                for line in formatted.lines() {
+                    self.output_lines.push(line.to_string());
+                }
+            } else {
+                for line in format!("err: {formatted}").lines() {
+                    self.output_lines.push(line.to_string());
+                }
+            }
+        }
+        if self.output_lines.len() > MAX_OUTPUT_LINES {
+            let drain = self.output_lines.len() - MAX_OUTPUT_LINES;
+            self.output_lines.drain(..drain);
+        }
+    }
+
+    /// Re-render all structured scrollback tables whenever the terminal pane width changes.
+    pub fn reflow_for_cols(&mut self, cols: usize) {
+        let cols = cols.clamp(32, 320);
+        if cols == self.current_cols {
+            return;
+        }
+        self.current_cols = cols;
+        self.output_lines.clear();
+        for blk in &self.blocks {
+            match blk {
+                ShellOutputBlock::Text(t) => {
+                    for line in t.lines() {
+                        self.output_lines.push(line.to_string());
+                    }
+                }
+                ShellOutputBlock::Table { prompt, value, force_json, ok } => {
+                    if !prompt.is_empty() {
+                        self.output_lines.push(prompt.clone());
+                    }
+                    let formatted = format_table_width(value, *force_json, cols);
+                    if !formatted.is_empty() {
+                        if *ok {
+                            for line in formatted.lines() {
+                                self.output_lines.push(line.to_string());
+                            }
+                        } else {
+                            for line in format!("err: {formatted}").lines() {
+                                self.output_lines.push(line.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         }
         if self.output_lines.len() > MAX_OUTPUT_LINES {
             let drain = self.output_lines.len() - MAX_OUTPUT_LINES;
@@ -196,6 +288,7 @@ impl ShellState {
 
     pub fn clear_output(&mut self) {
         self.output_lines.clear();
+        self.blocks.clear();
     }
 }
 
@@ -736,26 +829,34 @@ fn truncate_cell(s: &str, max: usize) -> String {
     out
 }
 
-pub fn format_table(val: &Value, force_json: bool) -> String {
+pub fn format_table_width(val: &Value, force_json: bool, cols_width: usize) -> String {
     if force_json {
         return serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
     }
+    let term_w = cols_width.clamp(32, 320);
     match val {
         Value::Null => "(empty)".to_string(),
         Value::String(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
+        Value::Number(n) => val_as_str(&Value::Number(n.clone())),
         Value::Object(map) => {
             if map.is_empty() {
                 return "{}".to_string();
             }
-            let max_k = map.keys().map(|k| k.len()).max().unwrap_or(4).min(18);
+            let max_k_cap = (term_w / 3).clamp(12, 30);
+            let max_k = map
+                .keys()
+                .map(|k| k.chars().count())
+                .max()
+                .unwrap_or(4)
+                .clamp(4, max_k_cap);
+            let max_v = term_w.saturating_sub(max_k + 2).max(16);
             let mut lines = Vec::new();
             for (k, v) in map {
                 let vstr = match v {
                     Value::Array(a) => format!("[{} items]", a.len()),
                     Value::Object(m) => format!("{{{} keys}}", m.len()),
-                    _ => truncate_cell(&val_as_str(v), 42),
+                    _ => truncate_cell(&val_as_str(v), max_v),
                 };
                 lines.push(format!("{:<width$}  {}", truncate_cell(k, max_k), vstr, width = max_k));
             }
@@ -767,29 +868,57 @@ pub fn format_table(val: &Value, force_json: bool) -> String {
             }
             let all_objs = arr.iter().all(|v| v.is_object());
             if !all_objs {
+                let max_cell = term_w.saturating_sub(4).max(20);
                 return arr
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| format!("{i:>2}  {}", truncate_cell(&val_as_str(v), 54)))
+                    .map(|(i, v)| format!("{i:>2}  {}", truncate_cell(&val_as_str(v), max_cell)))
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            // Collect up to 5 columns in stable order from first object.
+            let max_cols = if term_w >= 120 {
+                10
+            } else if term_w >= 80 {
+                7
+            } else {
+                5
+            };
             let mut cols: Vec<String> = Vec::new();
             if let Some(Value::Object(first)) = arr.first() {
                 for k in first.keys() {
-                    if cols.len() < 5 {
+                    if cols.len() < max_cols {
                         cols.push(k.clone());
                     }
                 }
             }
-            let mut widths: Vec<usize> = cols.iter().map(|c| c.len().min(16)).collect();
+            if cols.is_empty() {
+                return "(0 columns)".to_string();
+            }
+            // Start from natural column widths (no arbitrary 18-char cap!).
+            let mut widths: Vec<usize> = cols.iter().map(|c| c.chars().count().max(1)).collect();
             for row in arr {
                 for (ci, col) in cols.iter().enumerate() {
                     let cell = row.get(col).map(val_as_str).unwrap_or_default();
-                    widths[ci] = widths[ci].max(cell.chars().count().min(18));
+                    widths[ci] = widths[ci].max(cell.chars().count());
                 }
             }
+            // Proportionally shrink only the widest columns if total width exceeds terminal width.
+            let sep_w = cols.len().saturating_sub(1) * 2;
+            let budget = term_w.saturating_sub(sep_w).max(cols.len() * 4);
+            let mut total_w: usize = widths.iter().sum();
+            while total_w > budget {
+                let Some((widest_i, _)) = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, w)| **w > 4)
+                    .max_by_key(|(_, w)| **w)
+                else {
+                    break;
+                };
+                widths[widest_i] -= 1;
+                total_w -= 1;
+            }
+
             let mut lines = Vec::with_capacity(arr.len() + 2);
             let hdr = cols
                 .iter()
