@@ -2708,6 +2708,15 @@ impl HirselShell {
             return self.drop_hirsel_unit(rest.trim()).await;
         }
 
+        // Allow invoking already-compiled runnable Units directly inside the REPL (`calc 21`)!
+        let toks = shell::tokenize(line);
+        if let Some(first) = toks.first() {
+            if self.repl.units.contains_key(first) {
+                let args = if toks.len() > 1 { toks[1..].to_vec() } else { Vec::new() };
+                return self.run_hirsel_unit(first, &args).await;
+            }
+        }
+
         // Hirsel declaration (`fn`, `struct`, `enum`, `type`, `const`): type-check and commit to REPL decls!
         if HirselReplState::is_declaration(line) {
             let candidate = self.repl.build_source(Some(line), None);
@@ -2776,8 +2785,16 @@ impl HirselShell {
         if self.repl.active {
             let val = self.eval_repl_line(trimmed).await;
             let ok = val["ok"].as_bool().unwrap_or(false);
-            let table = shell::format_table_width(&val, false, target_cols);
-            self.shell_state.record_table_block(&prompt_line, val.clone(), false, ok);
+            let table = shell::format_repl_value(&val, target_cols);
+            let gui_text = shell::format_repl_value(&val, self.shell_state.current_cols);
+            self.shell_state.push_output(&prompt_line);
+            if !gui_text.is_empty() {
+                if ok {
+                    self.shell_state.push_output(&gui_text);
+                } else {
+                    self.shell_state.push_output(&format!("err: {gui_text}"));
+                }
+            }
             self.shell_state.last_command = trimmed.to_string();
             self.shell_state.last_value = val.clone();
             self.shell_state.last_table = table.clone();
