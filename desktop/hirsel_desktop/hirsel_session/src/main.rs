@@ -1901,6 +1901,28 @@ impl HirselShell {
         })
     }
 
+    fn find_free_card_slot(&self, w: u64, h: u64) -> (u64, u64) {
+        let pad = 16u64;
+        for row in 0..8u64 {
+            for col in 0..4u64 {
+                let x = 24 + col * 288;
+                let y = 420 + row * 120;
+                let overlaps = self.board.latest.cards.iter().any(|c| {
+                    let ax2 = x + w + pad;
+                    let ay2 = y + h + pad;
+                    let bx2 = c.x + c.w + pad;
+                    let by2 = c.y + c.h + pad;
+                    x < bx2 && c.x < ax2 && y < by2 && c.y < ay2
+                });
+                if !overlaps {
+                    return (x, y);
+                }
+            }
+        }
+        let n = self.board.latest.cards.len() as u64;
+        (24 + (n % 4) * 288, 420 + (n / 4) * 120)
+    }
+
     async fn apply_hirsel_ops(
         &mut self,
         ops: &[serde_json::Value],
@@ -1939,12 +1961,39 @@ impl HirselShell {
                     results.push(serde_json::json!({ "op": op, "ok": true, "alert": alert }));
                 }
                 "emit_card_view" => {
-                    let card_id = format!("live-{}", source_app.unwrap_or("applet"));
                     let title = op_val["title"].as_str().unwrap_or("Live Hirsel Applet");
                     let body = op_val["body"].as_str().unwrap_or("");
                     let tone = op_val["tone"].as_str().unwrap_or("sap");
-                    let res = self.board.put_card(&card_id, "applet", tone, 24, 420, 268, 98, title, body).await;
-                    results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "card_id": card_id }));
+                    let slug: String = title
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                        .collect::<String>()
+                        .trim_matches('-')
+                        .to_string();
+                    let default_id = if let Some(app) = source_app.filter(|a| !a.starts_with("unit:")) {
+                        format!("live-{app}")
+                    } else if !slug.is_empty() {
+                        format!("live-{slug}")
+                    } else {
+                        format!("live-{}", source_app.unwrap_or("applet"))
+                    };
+                    // Reuse existing card (preserving dragged position!) if an applet with the same id or title exists.
+                    let existing = self
+                        .board
+                        .latest
+                        .cards
+                        .iter()
+                        .find(|c| c.id == default_id || (c.kind == "applet" && c.title == title))
+                        .map(|c| (c.id.clone(), c.x, c.y, c.w, c.h));
+                    let (card_id, cx, cy, cw, ch) = match existing {
+                        Some((id, x, y, w, h)) => (id, x, y, w, h),
+                        None => {
+                            let (nx, ny) = self.find_free_card_slot(268, 98);
+                            (default_id, nx, ny, 268, 98)
+                        }
+                    };
+                    let res = self.board.put_card(&card_id, "applet", tone, cx, cy, cw, ch, title, body).await;
+                    results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "card_id": card_id, "x": cx, "y": cy }));
                 }
                 "wm_open" => {
                     mutated = true;
@@ -2035,7 +2084,8 @@ impl HirselShell {
                     let body = op_val["body"].as_str().unwrap_or("");
                     let tone = op_val["tone"].as_str().unwrap_or("cobalt");
                     let id = format!("hirsel-{}", self.board.latest.cards.len() + 1);
-                    let res = self.board.put_card(&id, "note", tone, 304, 420, 248, 98, title, body).await;
+                    let (nx, ny) = self.find_free_card_slot(248, 98);
+                    let res = self.board.put_card(&id, "note", tone, nx, ny, 248, 98, title, body).await;
                     results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "id": id }));
                 }
                 "delete_card" => {
@@ -2145,7 +2195,8 @@ impl HirselShell {
                         .or_else(|| v["error"].as_str())
                         .unwrap_or("no response");
                     let id = format!("ai-{}", self.board.latest.cards.len() + 1);
-                    let _ = self.board.put_card(&id, "applet", "violet", 304, 420, 268, 110, title, body).await;
+                    let (nx, ny) = self.find_free_card_slot(268, 110);
+                    let _ = self.board.put_card(&id, "applet", "violet", nx, ny, 268, 110, title, body).await;
                     results.push(serde_json::json!({ "op": op, "ok": v["ok"], "id": id, "provider": v["provider"] }));
                 }
                 "acp_boot" => {
