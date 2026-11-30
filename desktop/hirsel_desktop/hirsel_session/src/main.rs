@@ -35,6 +35,7 @@ use eval_client::EvalClient;
 use repl::HirselReplState;
 use shell::{ShellBuiltin, ShellExecResponse, ShellState};
 use fidl::endpoints::{Proxy, create_proxy};
+use fidl_fuchsia_hardware_power_statecontrol as fpower;
 use fidl_fuchsia_input as finput;
 use fidl_fuchsia_io as fio;
 use fidl_fuchsia_math as fmath;
@@ -216,6 +217,9 @@ enum ShellMsg {
         reply: oneshot::Sender<WorkstationSettings>,
     },
     ToggleSettingsUi,
+    PowerAction {
+        action: &'static str,
+    },
     ListVms {
         reply: oneshot::Sender<serde_json::Value>,
     },
@@ -456,10 +460,14 @@ struct HirselShell {
     _bg_transform: fland::TransformId,
     bg_content: fland::ContentId,
 
-    // Compositor-owned Top Bar (36px)
+    // Compositor-owned Top Bar (36px) + macOS-style System Menu dropdown
     top_bar_transform: fland::TransformId,
     top_bar_surface: painter::CpuSurface,
     top_bar_attached: bool,
+    sys_menu_transform: fland::TransformId,
+    sys_menu_surface: Option<painter::CpuSurface>,
+    sys_menu_attached: bool,
+    sys_menu_open: bool,
 
     // Split System Shell (`hirsel-sh` + optional Linux 6.1.102 AMD-SVM MicroVM)
     dev_border_transform: fland::TransformId,
@@ -965,6 +973,9 @@ impl HirselShell {
         flatland.set_content(&top_bar_transform, &top_bar_surface.content_id)?;
         flatland.set_translation(&top_bar_transform, &fmath::Vec_ { x: 0, y: 0 })?;
 
+        let sys_menu_transform = id_gen.next_transform_id();
+        flatland.create_transform(&sys_menu_transform)?;
+
         // Dev pane transforms (attached lazily when show_dev=true)
         let dev_border_transform = id_gen.next_transform_id();
         let dev_border_content = id_gen.next_content_id();
@@ -1048,6 +1059,10 @@ impl HirselShell {
             top_bar_transform,
             top_bar_surface,
             top_bar_attached: false,
+            sys_menu_transform,
+            sys_menu_surface: None,
+            sys_menu_attached: false,
+            sys_menu_open: false,
             dev_border_transform,
             dev_border_content,
             dev_transform,
@@ -1619,12 +1634,19 @@ impl HirselShell {
             self.flatland.set_content(&self.top_bar_transform, &self.top_bar_surface.content_id)?;
         }
         let toast = self.powerbox_toast.clone();
-        self.top_bar_surface.paint_with(|c| painter::paint_top_bar(c, &plan, &theme, &toast));
+        let menu_open = self.sys_menu_open;
+        self.top_bar_surface
+            .paint_with(|c| painter::paint_top_bar(c, &plan, &theme, &toast, menu_open));
 
         // Detach dynamic layers cleanly before re-attaching in exact security Z-order
         if self.top_bar_attached {
             let _ = self.flatland.remove_child(&self.ui_root_transform, &self.top_bar_transform);
             self.top_bar_attached = false;
+        }
+        if self.sys_menu_attached {
+            let _ = self.flatland.set_hit_regions(&self.sys_menu_transform, &[]);
+            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.sys_menu_transform);
+            self.sys_menu_attached = false;
         }
         if self.web_bar_attached {
             let _ = self.flatland.remove_child(&self.ui_root_transform, &self.web_bar_transform);
@@ -2012,6 +2034,40 @@ impl HirselShell {
         // Layer 4: Compositor-owned Top Trust Bar (above all viewports)
         self.flatland.add_child(&self.ui_root_transform, &self.top_bar_transform)?;
         self.top_bar_attached = true;
+
+        // Layer 4b: macOS-style System Menu dropdown (anchored under top-left `hirsel` pill)
+        if self.sys_menu_open && plan.layout.ceremony.is_none() {
+            if self.sys_menu_surface.is_none() {
+                let cid = self.id_gen.next_content_id();
+                let surf = painter::CpuSurface::new(
+                    "hirsel-sys-menu",
+                    painter::SYS_MENU_W,
+                    painter::SYS_MENU_H,
+                    &self.flatland,
+                    cid,
+                    fland::BlendMode::SrcOver,
+                )
+                .await?;
+                self.flatland.set_content(&self.sys_menu_transform, &surf.content_id)?;
+                self.sys_menu_surface = Some(surf);
+            }
+            if let Some(ref surf) = self.sys_menu_surface {
+                surf.paint_with(|c| painter::paint_system_menu(c, &theme));
+            }
+            self.flatland.set_translation(
+                &self.sys_menu_transform,
+                &fmath::Vec_ { x: painter::SYS_MENU_X, y: painter::SYS_MENU_Y },
+            )?;
+            // Intercept pointer hit-testing over child viewports (e.g. Chromium Figments)
+            // while the System Menu dropdown is open, so menu item clicks and outside-click
+            // dismissals go to `hirsel_shell` instead of falling through to the web canvas.
+            self.flatland.set_infinite_hit_region(
+                &self.sys_menu_transform,
+                fland::HitTestInteraction::Default,
+            )?;
+            self.flatland.add_child(&self.ui_root_transform, &self.sys_menu_transform)?;
+            self.sys_menu_attached = true;
+        }
 
         // Layer 5 (TOPMOST): Protected Approval Ceremony / SAS Lockdown overlay (rounded SrcOver card!)
         if let Some(ref cr) = plan.layout.ceremony {
@@ -4334,6 +4390,18 @@ impl HirselShell {
                     serde_json::json!({ "ok": false, "error": format!("device tree unavailable: {e:#}") })
                 }
             },
+            ShellBuiltin::Power { action } => {
+                let _ = self.tx.unbounded_send(ShellMsg::PowerAction { action });
+                serde_json::json!({
+                    "ok": true,
+                    "action": action,
+                    "message": if action == "reboot" {
+                        "Initiating graceful reboot via fuchsia.hardware.power.statecontrol/Admin..."
+                    } else {
+                        "Initiating graceful shutdown via fuchsia.hardware.power.statecontrol/Admin..."
+                    }
+                })
+            }
             ShellBuiltin::Ssh { sub, rest } => match sub.as_str() {
                 "status" | "info" => self
                     .ssh_state
@@ -4562,6 +4630,14 @@ impl HirselShell {
         match msg {
             ShellMsg::WmCommand { cmd, reply } => {
                 let trimmed = cmd.trim();
+                if trimmed == "DENY" && self.sys_menu_open && self.wm.latest.outbox.status != "staged" {
+                    self.sys_menu_open = false;
+                    let _ = self.apply_scene().await;
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Ok(self.wm.latest.clone()));
+                    }
+                    return;
+                }
                 if trimmed == "TOGGLE_FULLSCREEN" {
                     let target = self.focused_instance.clone().or_else(|| {
                         match self.wm.latest.focused.as_str() {
@@ -5183,6 +5259,42 @@ impl HirselShell {
                     }
                 }
             }
+            ShellMsg::PowerAction { action } => {
+                self.sys_menu_open = false;
+                self.persist_state();
+                self.powerbox_toast = if action == "reboot" {
+                    "Restarting safely...".to_string()
+                } else {
+                    "Shutting down safely...".to_string()
+                };
+                let _ = self.apply_scene().await;
+                let shutdown_action = if action == "reboot" {
+                    fpower::ShutdownAction::Reboot
+                } else {
+                    fpower::ShutdownAction::Poweroff
+                };
+                info!("Requesting graceful system power action: {action}");
+                fasync::Task::local(async move {
+                    // Brief pause so Flatland presents the toast & Fxfs flushes persisted state.
+                    fasync::Timer::new(std::time::Duration::from_millis(180)).await;
+                    match connect_to_protocol::<fpower::AdminMarker>() {
+                        Ok(admin) => {
+                            let opts = fpower::ShutdownOptions {
+                                action: Some(shutdown_action),
+                                reasons: Some(vec![fpower::ShutdownReason::UserRequest]),
+                                ..Default::default()
+                            };
+                            match admin.shutdown(&opts).await {
+                                Ok(Ok(())) => info!("Power Admin.Shutdown({action}) accepted"),
+                                Ok(Err(st)) => error!("Power Admin.Shutdown({action}) returned status {st}"),
+                                Err(e) => error!("Power Admin.Shutdown({action}) FIDL error: {e:?}"),
+                            }
+                        }
+                        Err(e) => error!("Failed to connect to fuchsia.hardware.power.statecontrol.Admin: {e:?}"),
+                    }
+                })
+                .detach();
+            }
             ShellMsg::MouseClick { x, y } => {
                 let scale = (self.settings.ui_scale_pct as f32) / 100.0;
                 let x = x / scale;
@@ -5207,8 +5319,59 @@ impl HirselShell {
                     }
                     return;
                 }
+                // 1b. If macOS-style System Menu dropdown is open, handle menu item or dismiss!
+                if self.sys_menu_open {
+                    if let Some(action) = painter::system_menu_hit(x, y) {
+                        self.sys_menu_open = false;
+                        match action {
+                            painter::SysMenuAction::Settings => {
+                                let _ = self.tx.unbounded_send(ShellMsg::ToggleSettingsUi);
+                            }
+                            painter::SysMenuAction::Activity => {
+                                let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                                    cmd: "TOGGLE_ACTIVITY".into(),
+                                    reply: None,
+                                });
+                                let _ = self.tx.unbounded_send(ShellMsg::ActivityTick);
+                            }
+                            painter::SysMenuAction::Shell => {
+                                let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                                    cmd: "TOGGLE_DEV".into(),
+                                    reply: None,
+                                });
+                            }
+                            painter::SysMenuAction::Restart => {
+                                let _ = self.tx.unbounded_send(ShellMsg::PowerAction {
+                                    action: "reboot",
+                                });
+                            }
+                            painter::SysMenuAction::Shutdown => {
+                                let _ = self.tx.unbounded_send(ShellMsg::PowerAction {
+                                    action: "poweroff",
+                                });
+                            }
+                        }
+                        let _ = self.apply_scene().await;
+                        return;
+                    }
+                    // Clicking `hirsel` pill again or anywhere outside closes the menu
+                    self.sys_menu_open = false;
+                    let _ = self.apply_scene().await;
+                    if x >= 10.0 && x < 88.0 && y < TOP_BAR_H as f32 {
+                        return;
+                    }
+                    // If user clicked outside the top bar, just dismiss the menu cleanly
+                    if y >= TOP_BAR_H as f32 {
+                        return;
+                    }
+                }
                 // 2. Floating Top Bar capsule pill clicks (y < TOP_BAR_H) — single source of truth from script.rs!
                 if y < TOP_BAR_H as f32 {
+                    if x >= 10.0 && x < 88.0 {
+                        self.sys_menu_open = !self.sys_menu_open;
+                        let _ = self.apply_scene().await;
+                        return;
+                    }
                     for p in script::top_bar_left_pills() {
                         if x >= p.x as f32 && x < (p.x + p.w) as f32 {
                             let _ = self.tx.unbounded_send(ShellMsg::WmCommand {

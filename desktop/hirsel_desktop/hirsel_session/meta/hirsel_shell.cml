@@ -41,6 +41,7 @@
         {
             protocol: [
                 "fuchsia.driver.development.Manager",
+                "fuchsia.hardware.power.statecontrol.Admin",
                 "fuchsia.kernel.Stats",
                 "fuchsia.media.Audio",
                 "fuchsia.media.AudioDeviceEnumerator",

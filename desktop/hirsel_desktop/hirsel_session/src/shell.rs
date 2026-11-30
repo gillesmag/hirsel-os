@@ -84,6 +84,7 @@ pub enum ShellBuiltin {
     CloseInstance { id: String },
     Wm,
     Devices { mode: String },
+    Power { action: &'static str },
     Ssh { sub: String, rest: String },
     Echo { text: String },
     Unknown { name: String, args: Vec<String> },
@@ -667,6 +668,8 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
         },
         "lspci" => ShellBuiltin::Devices { mode: "pci".to_string() },
         "lsusb" => ShellBuiltin::Devices { mode: "usb".to_string() },
+        "shutdown" | "poweroff" => ShellBuiltin::Power { action: "poweroff" },
+        "reboot" | "restart" => ShellBuiltin::Power { action: "reboot" },
         "ssh" => {
             let sub = toks.get(1).cloned().unwrap_or_else(|| "status".to_string());
             let rest = if toks.len() > 2 { toks[2..].join(" ") } else { String::new() };
@@ -1148,7 +1151,8 @@ pub fn is_shell_builtin_name(name: &str) -> bool {
             | "hirsel" | "eval" | "js" | "agent" | "vm" | "acp" | "ask"
             | "repl" | "hirsel-repl" | "units" | "unit" | "which" | "type"
             | "spawn" | "open" | "instances" | "inst" | "panes" | "send" | "move" | "close"
-            | "wm" | "devices" | "devtree" | "hw" | "lspci" | "lsusb" | "ssh" | "echo"
+            | "wm" | "devices" | "devtree" | "hw" | "lspci" | "lsusb" | "shutdown" | "poweroff"
+            | "reboot" | "restart" | "ssh" | "echo"
     )
 }
 
@@ -1160,6 +1164,7 @@ pub fn help_value() -> Value {
         {"cmd": "which <name>", "desc": "Show exact provenance (alias, builtin, or /data/units/<name>.hirsel) & shadowing"},
         {"cmd": "ps | mem | cpu", "desc": "Real Zircon processes, kernel RAM, per-CPU load"},
         {"cmd": "lspci | lsusb | devices [all|pci|usb|unbound|dump]", "desc": "Inspect live PCI/USB/ACPI device tree, unbound hardware & dump /data/hw-report.json"},
+        {"cmd": "shutdown | reboot", "desc": "Gracefully power off or restart Hirsel-OS via fuchsia.hardware.power.statecontrol/Admin"},
         {"cmd": "fs ls|cat|write|rm <path>", "desc": "Inspect or edit Fxfs /data files"},
         {"cmd": "tree | apps | board", "desc": "Inspect live OS visual tree, live apps, Figments board"},
         {"cmd": "hirsel <code> | eval <code>", "desc": "Compile & run real Hirsel against typed os@1 + ui@1 libraries"},

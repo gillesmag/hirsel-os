@@ -576,7 +576,13 @@ fn fmt_dollars(micros: u64) -> String {
 /// Floating 3-island Top Bar (Waybar / Quickshell × Figments "One Sun") in real Host Grotesk + Fragment Mono.
 /// Pill hitboxes come directly from `crate::script::top_bar_left_pills()` so painting, mouse clicks,
 /// and the OS visual tree (`GET /_hirsel/tree`) share a single source of truth.
-pub fn paint_top_bar(c: &mut Canvas<'_>, plan: &ScenePlan, theme: &str, powerbox_toast: &str) {
+pub fn paint_top_bar(
+    c: &mut Canvas<'_>,
+    plan: &ScenePlan,
+    theme: &str,
+    powerbox_toast: &str,
+    sys_menu_open: bool,
+) {
     let pal = palette_for(theme);
     let locked = plan.sas || plan.outbox.status == "staged";
 
@@ -587,12 +593,15 @@ pub fn paint_top_bar(c: &mut Canvas<'_>, plan: &ScenePlan, theme: &str, powerbox
     let rad = 14.0f32;
     let cy_f = (bar_y + bar_h / 2) as f32;
 
-    // ── LEFT ISLAND: Brand + Workspace / Domain pills ──
+    // ── LEFT ISLAND: Brand (macOS-style System Menu trigger) + Workspace / Domain pills ──
     let left_x = 10usize;
     let left_w = TOP_BAR_LEFT_ISLAND_W;
     c.fill_rounded_rect(left_x, bar_y, left_w, bar_h, rad, pal.paper);
     c.stroke_rounded_rect(left_x, bar_y, left_w, bar_h, rad, 1.0, pal.line_strong);
 
+    if sys_menu_open {
+        c.fill_rounded_rect(left_x + 3, bar_y + 3, 69, bar_h - 6, 11.0, pal.cobalt_tint);
+    }
     let brand_dot = if locked { pal.vermilion } else { pal.cobalt };
     c.fill_circle((left_x + 16) as f32, cy_f, 3.8, brand_dot);
     c.draw_text_cy(&FONT_UI, (left_x + 26) as i32, bar_y, bar_h, 88, "hirsel", pal.ink);
@@ -709,6 +718,95 @@ pub fn paint_top_bar(c: &mut Canvas<'_>, plan: &ScenePlan, theme: &str, powerbox
     rx += 11;
 
     c.draw_text_cy(&FONT_UI, rx, bar_y, bar_h, rmax, cap_txt, cap_col);
+}
+
+pub const SYS_MENU_X: i32 = 10;
+pub const SYS_MENU_Y: i32 = 42;
+pub const SYS_MENU_W: u32 = 224;
+pub const SYS_MENU_H: u32 = 204;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysMenuAction {
+    Settings,
+    Activity,
+    Shell,
+    Restart,
+    Shutdown,
+}
+
+struct SysMenuRow {
+    y: usize,
+    h: usize,
+    label: &'static str,
+    shortcut: &'static str,
+    action: SysMenuAction,
+}
+
+const SYS_MENU_ROWS: [SysMenuRow; 5] = [
+    SysMenuRow { y: 34, h: 28, label: "System Settings...", shortcut: "", action: SysMenuAction::Settings },
+    SysMenuRow { y: 64, h: 28, label: "Activity Manager", shortcut: "F7", action: SysMenuAction::Activity },
+    SysMenuRow { y: 94, h: 28, label: "System Shell", shortcut: "F2", action: SysMenuAction::Shell },
+    SysMenuRow { y: 134, h: 30, label: "Restart...", shortcut: "", action: SysMenuAction::Restart },
+    SysMenuRow { y: 166, h: 30, label: "Shut Down...", shortcut: "", action: SysMenuAction::Shutdown },
+];
+
+pub fn system_menu_hit(x: f32, y: f32) -> Option<SysMenuAction> {
+    let rx = x - SYS_MENU_X as f32;
+    let ry = y - SYS_MENU_Y as f32;
+    if rx < 0.0 || ry < 0.0 || rx >= SYS_MENU_W as f32 || ry >= SYS_MENU_H as f32 {
+        return None;
+    }
+    for row in &SYS_MENU_ROWS {
+        if ry >= row.y as f32 && ry < (row.y + row.h) as f32 {
+            return Some(row.action);
+        }
+    }
+    None
+}
+
+/// macOS-style System Menu dropdown anchored under the top-left `hirsel` brand pill.
+pub fn paint_system_menu(c: &mut Canvas<'_>, theme: &str) {
+    let pal = palette_for(theme);
+    let w = c.width;
+    let h = c.height;
+
+    c.fill_rect(0, 0, w, h, [0, 0, 0, 0]);
+    c.fill_rounded_rect(0, 0, w, h, 12.0, pal.paper);
+    c.stroke_rounded_rect(0, 0, w, h, 12.0, 1.5, pal.line_strong);
+
+    // Header
+    c.fill_circle(16.0, 17.0, 3.4, pal.cobalt);
+    let hdr = format!("Hirsel-OS · {}", std::env::consts::ARCH);
+    c.draw_text_cy(&FONT_MONO, 27, 4, 24, (w - 10) as i32, &hdr, pal.ink3);
+    c.fill_rect(10, 29, w.saturating_sub(20), 1, pal.line);
+
+    // Divider before power actions
+    c.fill_rect(10, 127, w.saturating_sub(20), 1, pal.line_strong);
+
+    for row in &SYS_MENU_ROWS {
+        let (dot, fg, tint) = match row.action {
+            SysMenuAction::Restart => (pal.ochre, pal.ink, None),
+            SysMenuAction::Shutdown => (pal.vermilion, pal.vermilion, Some(pal.vermilion_tint)),
+            _ => (pal.cobalt, pal.ink, None),
+        };
+        if let Some(bg) = tint {
+            c.fill_rounded_rect(6, row.y, w.saturating_sub(12), row.h, 7.0, bg);
+        }
+        c.fill_circle(18.0, (row.y + row.h / 2) as f32, 3.2, dot);
+        c.draw_text_cy(&FONT_UI, 30, row.y, row.h, (w - 36) as i32, row.label, fg);
+        if !row.shortcut.is_empty() {
+            let sw = FONT_MONO.measure_width(row.shortcut) as usize;
+            c.draw_text_cy(
+                &FONT_MONO,
+                (w.saturating_sub(sw + 14)) as i32,
+                row.y,
+                row.h,
+                (w - 6) as i32,
+                row.shortcut,
+                pal.ink3,
+            );
+        }
+    }
 }
 
 /// Sleek compositor-owned unforgeable Origin Bar above Isolated Web #2.
