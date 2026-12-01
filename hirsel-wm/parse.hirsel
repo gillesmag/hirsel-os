@@ -1,0 +1,281 @@
+// Shared v1 (space-delimited) and v2 (tab-delimited) WM command parsers.
+
+// ── Shared Command Parsers (v1 space-delimited + v2 tab-delimited) ────────────
+
+pub fn parse_domain(s: String) -> Option[wm.Domain] {
+    if s == "figments" { return Some(Figments) }
+    if s == "vm_dev" || s == "shell" { return Some(VmDev) }
+    if s == "activity" { return Some(Activity) }
+    if s == "web_untrusted" || s == "web" { return Some(WebUntrusted) }
+    if s == "native_unit" || s == "unit" { return Some(NativeUnit) }
+    if s == "trusted_chrome" { return Some(TrustedChrome) }
+    None
+}
+
+fn parse_u64_strict(s: String) -> Option[u64] {
+    match int.parse_uint(s, 10u32) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn parse_u64_or(s: String, fallback: u64) -> u64 {
+    match int.parse_uint(s, 10u32) {
+        Ok(n) => n,
+        Error(_) => fallback,
+    }
+}
+
+fn parse_dir(s: String) -> Option[u64] {
+    if s == "left" || s == "west" || s == "h" { return Some(wm.DIR_LEFT) }
+    if s == "right" || s == "east" || s == "l" { return Some(wm.DIR_RIGHT) }
+    if s == "up" || s == "north" || s == "k" { return Some(wm.DIR_UP) }
+    if s == "down" || s == "south" || s == "j" { return Some(wm.DIR_DOWN) }
+    None
+}
+
+fn parse_preset(s: String) -> Option[u64] {
+    if s == "columns" || s == "default" { return Some(wm.PRESET_COLUMNS) }
+    if s == "master" || s == "master_stack" || s == "tall" { return Some(wm.PRESET_MASTER) }
+    if s == "monocle" || s == "tabbed" || s == "full" { return Some(wm.PRESET_MONOCLE) }
+    None
+}
+
+fn split_sep(line: String, sep: String, skip_empty: bool) -> List[String] {
+    let mut parts: List[String] = list.new()
+    let mut at = 0u64
+    loop {
+        match std.string.next_split(line, at, sep) {
+            Some((part, next)) => {
+                if !skip_empty || string.byte_len(part) > 0u64 {
+                    list.push(mut parts, string.from(part))
+                }
+                at = next
+            },
+            None => break,
+        }
+    }
+    take parts
+}
+
+fn parse_parts(parts: List[String], strict: bool) -> Result[wm.Event, String] {
+    let n = list.len(parts)
+    if n == 0u64 {
+        return Error("empty_command")
+    }
+    let cmd = string.from(parts[0u64])
+
+    if cmd == "RESIZE" && n >= 3u64 {
+        if strict {
+            let Some(w) = parse_u64_strict(string.from(parts[1u64])) else { return Error("invalid_width") }
+            let Some(h) = parse_u64_strict(string.from(parts[2u64])) else { return Error("invalid_height") }
+            return Ok(Resize(w: w, h: h))
+        }
+        let w = parse_u64_or(string.from(parts[1u64]), 1280u64)
+        let h = parse_u64_or(string.from(parts[2u64]), 800u64)
+        return Ok(Resize(w: w, h: h))
+    }
+    if cmd == "SPLIT_X_LEFT" { return Ok(SplitXLeft) }
+    if cmd == "SPLIT_X_RIGHT" { return Ok(SplitXRight) }
+    if cmd == "SPLIT_Y_UP" { return Ok(SplitYUp) }
+    if cmd == "SPLIT_Y_DOWN" { return Ok(SplitYDown) }
+    if cmd == "SPLIT_RESET" { return Ok(SplitReset) }
+    if cmd == "SPLIT_X" && n >= 2u64 {
+        let pct = if strict {
+            match parse_u64_strict(string.from(parts[1u64])) {
+                Some(v) => v,
+                None => return Error("invalid_split_x"),
+            }
+        } else {
+            parse_u64_or(string.from(parts[1u64]), 58u64)
+        }
+        return Ok(SetSplitX(pct: pct))
+    }
+    if cmd == "SPLIT_Y" && n >= 2u64 {
+        let pct = if strict {
+            match parse_u64_strict(string.from(parts[1u64])) {
+                Some(v) => v,
+                None => return Error("invalid_split_y"),
+            }
+        } else {
+            parse_u64_or(string.from(parts[1u64]), 50u64)
+        }
+        return Ok(SetSplitY(pct: pct))
+    }
+    if cmd == "TOGGLE_DEV" || cmd == "TOGGLE_SHELL" { return Ok(ToggleDev) }
+    if cmd == "TOGGLE_ACTIVITY" { return Ok(ToggleActivity) }
+    if cmd == "TOGGLE_WEB" { return Ok(ToggleWeb) }
+    if cmd == "TOGGLE_SAS" { return Ok(ToggleSas) }
+    if cmd == "CLOSE_SAS" { return Ok(CloseSas) }
+    if cmd == "TOGGLE_ROOM" { return Ok(ToggleRoom) }
+    if cmd == "DENY" { return Ok(DenyEffect) }
+    if cmd == "REVOKE" { return Ok(RevokeAgentConn) }
+    if cmd == "RESTORE" { return Ok(RestoreAgentConn) }
+    if cmd == "FOCUS" && n >= 2u64 {
+        let arg = string.from(parts[1u64])
+        match parse_domain(arg) {
+            Some(d) => return Ok(UserFocus(d: d)),
+            None => return Ok(FocusWin(id: take arg)),
+        }
+    }
+    if cmd == "CLIENT_FOCUS" && n >= 2u64 {
+        match parse_domain(string.from(parts[1u64])) {
+            Some(d) => return Ok(ClientFocusRequest(d: d)),
+            None => return Ok(ClientFocusRequest(d: WebUntrusted)),
+        }
+    }
+    if cmd == "STAGE" && n >= 6u64 {
+        let id = parse_u64_or(string.from(parts[1u64]), 1u64)
+        let digest = parse_u64_or(string.from(parts[2u64]), 0u64)
+        let cost = parse_u64_or(string.from(parts[3u64]), 0u64)
+        let target = string.from(parts[4u64])
+        // Rejoin any space-separated summary tokens in v1 mode instead of truncating at parts[5]
+        let mut summary = string.from(parts[5u64])
+        let mut si = 6u64
+        while si < n {
+            string.push(mut summary, " ")
+            string.push(mut summary, parts[si])
+            si += 1u64
+        }
+        return Ok(StageEffect(id: id, digest: digest, cost_micros: cost, target: take target, summary: take summary))
+    }
+    if cmd == "APPROVE" && n >= 3u64 {
+        let id = parse_u64_or(string.from(parts[1u64]), 0u64)
+        let digest = parse_u64_or(string.from(parts[2u64]), 0u64)
+        return Ok(ApproveEffect(id: id, digest: digest))
+    }
+    if cmd == "CLIP_COPY" && n >= 3u64 {
+        let tag = parse_u64_or(string.from(parts[2u64]), 0u64)
+        match parse_domain(string.from(parts[1u64])) {
+            Some(d) => return Ok(ClipCopy(d: d, tag: tag)),
+            None => return Error("unknown_domain"),
+        }
+    }
+    if cmd == "POWERBOX_PASTE" && n >= 3u64 {
+        match parse_domain(string.from(parts[1u64])) {
+            Some(src) => match parse_domain(string.from(parts[2u64])) {
+                Some(dst) => return Ok(PowerboxPaste(from: src, to: dst)),
+                None => return Error("unknown_dest_domain"),
+            },
+            None => return Error("unknown_src_domain"),
+        }
+    }
+
+    // ── v2 Tiling, Floating, Workspace & Scratchpad Commands ──────────────────
+    if cmd == "WIN_ADD" && n >= 3u64 {
+        let wid = string.from(parts[1u64])
+        let dom = match parse_domain(string.from(parts[2u64])) {
+            Some(d) => d,
+            None => NativeUnit,
+        }
+        let floating = if n >= 4u64 {
+            let mode = string.from(parts[3u64])
+            mode == "floating" || mode == "float" || mode == "true" || mode == "1"
+        } else {
+            false
+        }
+        return Ok(WinAdd(id: take wid, domain: dom, floating: floating))
+    }
+    if cmd == "WIN_REMOVE" && n >= 2u64 {
+        return Ok(WinRemove(id: string.from(parts[1u64])))
+    }
+    if cmd == "FOCUS_WIN" && n >= 2u64 {
+        return Ok(FocusWin(id: string.from(parts[1u64])))
+    }
+    if cmd == "FOCUS_DIR" && n >= 2u64 {
+        match parse_dir(string.from(parts[1u64])) {
+            Some(d) => return Ok(FocusDir(dir: d)),
+            None => return Error("invalid_direction"),
+        }
+    }
+    if cmd == "FOCUS_NEXT" { return Ok(FocusNext) }
+    if cmd == "FOCUS_PREV" { return Ok(FocusPrev) }
+    if cmd == "FOCUS_LAYER_TOGGLE" { return Ok(FocusLayerToggle) }
+    if cmd == "MOVE_COL" && n >= 2u64 {
+        match parse_dir(string.from(parts[1u64])) {
+            Some(d) => return Ok(MoveCol(dir: d)),
+            None => return Error("invalid_direction"),
+        }
+    }
+    if cmd == "SWAP_DIR" && n >= 2u64 {
+        match parse_dir(string.from(parts[1u64])) {
+            Some(d) => return Ok(SwapDir(dir: d)),
+            None => return Error("invalid_direction"),
+        }
+    }
+    if cmd == "SWAP_MASTER" { return Ok(SwapMaster) }
+    if cmd == "TOGGLE_COL_TABBED" { return Ok(ToggleColTabbed) }
+    if cmd == "SELECT_TAB" && n >= 3u64 {
+        let Some(col) = parse_u64_strict(string.from(parts[1u64])) else { return Error("invalid_col") }
+        let Some(idx) = parse_u64_strict(string.from(parts[2u64])) else { return Error("invalid_tab_idx") }
+        return Ok(SelectTab(col: col, idx: idx))
+    }
+    if cmd == "TAB_NEXT" { return Ok(TabNext) }
+    if cmd == "TAB_PREV" { return Ok(TabPrev) }
+    if cmd == "TOGGLE_FLOAT" {
+        let wid = if n >= 2u64 { string.from(parts[1u64]) } else { string.new() }
+        return Ok(ToggleFloat(id: take wid))
+    }
+    if cmd == "FLOAT_SET" && n >= 6u64 {
+        let wid = string.from(parts[1u64])
+        let Some(x) = parse_u64_strict(string.from(parts[2u64])) else { return Error("invalid_x") }
+        let Some(y) = parse_u64_strict(string.from(parts[3u64])) else { return Error("invalid_y") }
+        let Some(w) = parse_u64_strict(string.from(parts[4u64])) else { return Error("invalid_w") }
+        let Some(h) = parse_u64_strict(string.from(parts[5u64])) else { return Error("invalid_h") }
+        return Ok(SetFloatRect(id: take wid, x: x, y: y, w: w, h: h))
+    }
+    if cmd == "TOGGLE_FULLSCREEN" {
+        let wid = if n >= 2u64 { string.from(parts[1u64]) } else { string.new() }
+        return Ok(ToggleFullscreen(id: take wid))
+    }
+    if cmd == "WS_SWITCH" && n >= 2u64 {
+        let Some(num) = parse_u64_strict(string.from(parts[1u64])) else { return Error("invalid_ws") }
+        if num >= 1u64 && num <= wm.WS_COUNT {
+            return Ok(WsSwitch(ws: num - 1u64))
+        }
+        return Error("ws_out_of_range")
+    }
+    if cmd == "WS_MOVE" && n >= 2u64 {
+        let Some(num) = parse_u64_strict(string.from(parts[1u64])) else { return Error("invalid_ws") }
+        if num >= 1u64 && num <= wm.WS_COUNT {
+            let wid = if n >= 3u64 { string.from(parts[2u64]) } else { string.new() }
+            return Ok(WsMoveWin(ws: num - 1u64, id: take wid))
+        }
+        return Error("ws_out_of_range")
+    }
+    if cmd == "SCRATCHPAD_SEND" {
+        let wid = if n >= 2u64 { string.from(parts[1u64]) } else { string.new() }
+        return Ok(ScratchpadSend(id: take wid))
+    }
+    if cmd == "SCRATCHPAD_TOGGLE" { return Ok(ScratchpadToggle) }
+    if cmd == "COL_RATIO" && n >= 3u64 {
+        let Some(col) = parse_u64_strict(string.from(parts[1u64])) else { return Error("invalid_col") }
+        let Some(pct) = parse_u64_strict(string.from(parts[2u64])) else { return Error("invalid_pct") }
+        return Ok(SetColRatio(col: col, pct: pct))
+    }
+    if cmd == "LAYOUT_PRESET" && n >= 2u64 {
+        match parse_preset(string.from(parts[1u64])) {
+            Some(p) => return Ok(LayoutPreset(preset: p)),
+            None => return Error("invalid_preset"),
+        }
+    }
+    Error("unknown_command:\(cmd)")
+}
+
+pub fn parse_wm_command(raw: String) -> Result[wm.Event, String] {
+    let trimmed = string.from(string.trim_ascii(raw))
+    if string.byte_len(trimmed) == 0u64 {
+        return Error("empty_command")
+    }
+    let parts = split_sep(take trimmed, " ", true)
+    parse_parts(take parts, false)
+}
+
+pub fn parse_wm2_command(raw: String) -> Result[wm.Event, String] {
+    let trimmed = string.from(string.trim_ascii(raw))
+    if string.byte_len(trimmed) == 0u64 {
+        return Error("empty_command")
+    }
+    let parts = split_sep(take trimmed, "\t", false)
+    parse_parts(take parts, true)
+}

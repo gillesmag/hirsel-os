@@ -1,0 +1,582 @@
+// Pure geometry engine (1..3 columns, derived tabs/folding, Mutter float clamping) & JSON serializer.
+
+// ── Pure Geometry Engine (Derived Columns, Derived Tabs, Mutter Clamping) ─────
+
+fn clamp_float_rect(fg: wm.FloatGeom, sw: u64, sh: u64, work: wm.Rect) -> wm.Rect {
+    let fw = order.min(order.max(fg.w, wm.MIN_FLOOR_PX), order.max(work.w, wm.MIN_FLOOR_PX))
+    let fh = order.min(order.max(fg.h, wm.MIN_FLOOR_PX), order.max(work.h, wm.MIN_FLOOR_PX))
+    // Scale saved offset proportionally relative to ref work area, then clamp with Mutter reachability floor
+    let rel_x = wm.sat_sub(fg.x, work.x)
+    let rel_y = wm.sat_sub(fg.y, work.y)
+    let scaled_x = work.x + (rel_x * order.max(work.w, 1u64)) / order.max(fg.ref_w, 1u64)
+    let scaled_y = work.y + (rel_y * order.max(work.h, 1u64)) / order.max(fg.ref_h, 1u64)
+
+    // Keep floating windows strictly below TOP_BAR_H and at least min_vis px on-screen
+    let min_vis_x = wm.clamp_u64(fw / 4u64, 24u64, 75u64)
+    let min_vis_y = wm.clamp_u64(fh / 4u64, 24u64, 75u64)
+    let max_x = wm.sat_sub(sw, order.min(fw, min_vis_x))
+    let max_y = wm.sat_sub(sh, order.min(fh, min_vis_y))
+    let cx = order.min(scaled_x, max_x)
+    let cy = wm.clamp_u64(scaled_y, wm.TOP_BAR_H, order.max(wm.TOP_BAR_H, max_y))
+    // Ensure rect fits cleanly inside screen bounds if user hasn't dragged off-edge
+    let final_w = order.min(fw, wm.sat_sub(sw, cx))
+    let final_h = order.min(fh, wm.sat_sub(sh, cy))
+    wm.Rect(x: cx, y: cy, w: order.max(final_w, 1u64), h: order.max(final_h, 1u64))
+}
+
+fn compute_ceremony_rect(s: wm.WmState) -> Option[wm.Rect] {
+    if !wm.input_locked_to_trusted(s) {
+        return None
+    }
+    let sw = wm.safe_screen_w(s.width)
+    let sh = wm.safe_screen_h(s.height)
+    let avail_w = if sw > 24u64 { sw - 24u64 } else { sw }
+    let below_bar = wm.sat_sub(sh, wm.TOP_BAR_H)
+    let avail_h = if below_bar > 24u64 { below_bar - 24u64 } else { order.max(below_bar, 1u64) }
+    let cw = order.min(560u64, avail_w)
+    let ch = order.min(316u64, avail_h)
+    let cx = wm.sat_sub(sw, cw) / 2u64
+    let cy = wm.TOP_BAR_H + wm.sat_sub(below_bar, ch) / 2u64
+    Some(wm.Rect(x: cx, y: cy, w: cw, h: ch))
+}
+
+fn win_domain_of(s: wm.WmState, id: String) -> wm.Domain {
+    match wm.find_win_idx(s.windows, id) {
+        Some(i) => s.windows[i].domain,
+        None => NativeUnit,
+    }
+}
+
+fn compute_fullscreen_layout(s: wm.WmState, fs_id: String, work: wm.Rect, ceremony_rect: Option[wm.Rect], display_too_small: bool) -> wm.Layout {
+    let mut placements: List[wm.PlacedWin] = list.new()
+    let mut fig_rect = work
+    let mut dev_rect: Option[wm.Rect] = None
+    let mut act_rect: Option[wm.Rect] = None
+    let mut web_rect: Option[wm.Rect] = None
+    let mut wi = 0u64
+    while wi < list.len(s.windows) {
+        let rec = s.windows[wi]
+        let is_fs = rec.id == fs_id
+        let r = if is_fs { work } else { wm.Rect(x: work.x, y: work.y, w: 0u64, h: 0u64) }
+        if is_fs {
+            if rec.id == "figments" { fig_rect = r }
+            if rec.id == "vm_dev" { dev_rect = Some(r) }
+            if rec.id == "activity" { act_rect = Some(r) }
+            if rec.id == "web_untrusted" { web_rect = Some(r) }
+        }
+        if rec.ws == s.active_ws {
+            let layer_s = if is_fs { string.from("fullscreen") } else { string.from("hidden") }
+            list.push(
+                mut placements,
+                wm.PlacedWin(
+                    id: string.from(rec.id),
+                    domain: rec.domain,
+                    ws: rec.ws,
+                    placement: rec.placement,
+                    layer: take layer_s,
+                    visible: is_fs,
+                    focused: is_fs && !wm.input_locked_to_trusted(s),
+                    tabbed: false,
+                    col: 0u64,
+                    tab_idx: 0u64,
+                    tab_count: 1u64,
+                    rect: r,
+                    z: if is_fs { 200u64 } else { 0u64 },
+                ),
+            )
+        }
+        wi += 1u64
+    }
+    wm.Layout(
+        figments: fig_rect,
+        vm_dev: dev_rect,
+        activity: act_rect,
+        web: web_rect,
+        ceremony: ceremony_rect,
+        display_too_small: display_too_small,
+        placements: take placements,
+        tab_bars: list.new(),
+    )
+}
+
+pub fn compute_layout(s: wm.WmState) -> wm.Layout {
+    let sw = wm.safe_screen_w(s.width)
+    let sh = wm.safe_screen_h(s.height)
+    let work = wm.work_area(sw, sh)
+    let ceremony_rect = compute_ceremony_rect(s)
+    let ws = s.workspaces[s.active_ws]
+    let display_too_small = work.w < wm.MIN_FLOOR_PX || work.h < wm.MIN_FLOOR_PX
+
+    // Case 1: Active workspace has a fullscreen presentation override
+    if let Some(fs_id) = ws.fullscreen {
+        return compute_fullscreen_layout(s, fs_id, work, ceremony_rect, display_too_small)
+    }
+
+    let mut placements: List[wm.PlacedWin] = list.new()
+    let mut tab_bars: List[wm.TabBar] = list.new()
+    let mut fig_rect = work
+    let mut dev_rect: Option[wm.Rect] = None
+    let mut act_rect: Option[wm.Rect] = None
+    let mut web_rect: Option[wm.Rect] = None
+    let mut z_counter = 1u64
+
+    // Case 2: Normal tiling (1..3 fit-to-screen columns with derived folding & derived tab overflow)
+    let nc = list.len(ws.cols)
+    if nc > 0u64 && !display_too_small {
+        let min_col_slot = wm.MIN_TILE_W + wm.GAP_PX
+        let max_cols_fit = order.max(1u64, (work.w + wm.GAP_PX) / min_col_slot)
+        let fold_to_single = nc > max_cols_fit
+
+        if fold_to_single {
+            // Derived narrow-screen folding: fold all tiled windows into 1 tabbed column without mutating state
+            let mut all_ids: List[String] = list.new()
+            let mut active_tab = 0u64
+            let mut ci = 0u64
+            while ci < nc {
+                let mut ri = 0u64
+                while ri < list.len(ws.cols[ci].windows) {
+                    let wid = string.from(ws.cols[ci].windows[ri])
+                    if wid == s.focused_id {
+                        active_tab = list.len(all_ids)
+                    }
+                    list.push(mut all_ids, take wid)
+                    ri += 1u64
+                }
+                ci += 1u64
+            }
+            let total_tabs = list.len(all_ids)
+            if total_tabs > 0u64 {
+                let bar_h = if total_tabs > 1u64 && work.h > wm.TAB_BAR_H + wm.MIN_FLOOR_PX { wm.TAB_BAR_H } else { 0u64 }
+                let pane_rect = wm.Rect(
+                    x: work.x,
+                    y: work.y + bar_h,
+                    w: work.w,
+                    h: wm.sat_sub(work.h, bar_h),
+                )
+                if bar_h > 0u64 {
+                    let mut bar_wins: List[String] = list.new()
+                    let mut bi = 0u64
+                    while bi < total_tabs {
+                        list.push(mut bar_wins, string.from(all_ids[bi]))
+                        bi += 1u64
+                    }
+                    list.push(
+                        mut tab_bars,
+                        wm.TabBar(
+                            col: 0u64,
+                            rect: wm.Rect(x: work.x, y: work.y, w: work.w, h: bar_h),
+                            active_idx: active_tab,
+                            windows: take bar_wins,
+                        ),
+                    )
+                }
+                let mut ti = 0u64
+                while ti < total_tabs {
+                    let wid = string.from(all_ids[ti])
+                    let is_vis = ti == active_tab
+                    let r = if is_vis { pane_rect } else { wm.Rect(x: work.x, y: work.y, w: 0u64, h: 0u64) }
+                    if is_vis {
+                        if wid == "figments" { fig_rect = r }
+                        if wid == "vm_dev" { dev_rect = Some(r) }
+                        if wid == "activity" { act_rect = Some(r) }
+                        if wid == "web_untrusted" { web_rect = Some(r) }
+                    }
+                    let dom = win_domain_of(s, wid)
+                    let layer_s = if is_vis { string.from("tiled") } else { string.from("hidden") }
+                    list.push(
+                        mut placements,
+                        wm.PlacedWin(
+                            id: string.from(wid),
+                            domain: dom,
+                            ws: s.active_ws,
+                            placement: Tiled,
+                            layer: take layer_s,
+                            visible: is_vis,
+                            focused: is_vis && wid == s.focused_id && !wm.input_locked_to_trusted(s),
+                            tabbed: total_tabs > 1u64,
+                            col: 0u64,
+                            tab_idx: ti,
+                            tab_count: total_tabs,
+                            rect: r,
+                            z: z_counter,
+                        ),
+                    )
+                    z_counter += 1u64
+                    ti += 1u64
+                }
+            }
+        } else {
+            // Render all nc columns horizontally with exact remainder on last column
+            let total_col_gaps = (nc - 1u64) * wm.GAP_PX
+            let avail_col_w = wm.sat_sub(work.w, total_col_gaps)
+            let mut cur_x = work.x
+            let mut ci = 0u64
+            while ci < nc {
+                let col = ws.cols[ci]
+                let col_w = if ci + 1u64 == nc {
+                    wm.sat_sub(work.x + work.w, cur_x)
+                } else {
+                    let ratio = if ci < list.len(ws.col_ratios) { ws.col_ratios[ci] } else { 100u64 / nc }
+                    let raw_w = (avail_col_w * ratio) / 100u64
+                    let rem_cols = nc - ci - 1u64
+                    let max_w = wm.sat_sub(wm.sat_sub(work.x + work.w, cur_x), rem_cols * (wm.MIN_FLOOR_PX + wm.GAP_PX))
+                    wm.clamp_u64(raw_w, wm.MIN_FLOOR_PX, order.max(wm.MIN_FLOOR_PX, max_w))
+                }
+
+                let nw = list.len(col.windows)
+                if nw > 0u64 {
+                    let total_row_gaps = (nw - 1u64) * wm.GAP_PX
+                    let min_needed_h = nw * wm.MIN_TILE_H + total_row_gaps
+                    // Derived tab overflow: tab automatically when user requested OR when stacked tiles cannot meet MIN_TILE_H
+                    let effective_tabbed = nw > 1u64 && (col.tabbed || work.h < min_needed_h)
+
+                    if effective_tabbed {
+                        let bar_h = if work.h > wm.TAB_BAR_H + wm.MIN_FLOOR_PX { wm.TAB_BAR_H } else { 0u64 }
+                        let pane_rect = wm.Rect(
+                            x: cur_x,
+                            y: work.y + bar_h,
+                            w: col_w,
+                            h: wm.sat_sub(work.h, bar_h),
+                        )
+                        let act_i = if col.active_idx < nw { col.active_idx } else { 0u64 }
+                        if bar_h > 0u64 {
+                            let mut bar_wins: List[String] = list.new()
+                            let mut bi = 0u64
+                            while bi < nw {
+                                list.push(mut bar_wins, string.from(col.windows[bi]))
+                                bi += 1u64
+                            }
+                            list.push(
+                                mut tab_bars,
+                                wm.TabBar(
+                                    col: ci,
+                                    rect: wm.Rect(x: cur_x, y: work.y, w: col_w, h: bar_h),
+                                    active_idx: act_i,
+                                    windows: take bar_wins,
+                                ),
+                            )
+                        }
+                        let mut ri = 0u64
+                        while ri < nw {
+                            let wid = string.from(col.windows[ri])
+                            let is_vis = ri == act_i
+                            let r = if is_vis { pane_rect } else { wm.Rect(x: cur_x, y: work.y, w: 0u64, h: 0u64) }
+                            if is_vis {
+                                if wid == "figments" { fig_rect = r }
+                                if wid == "vm_dev" { dev_rect = Some(r) }
+                                if wid == "activity" { act_rect = Some(r) }
+                                if wid == "web_untrusted" { web_rect = Some(r) }
+                            }
+                            let dom = win_domain_of(s, wid)
+                            let layer_s = if is_vis { string.from("tiled") } else { string.from("hidden") }
+                            list.push(
+                                mut placements,
+                                wm.PlacedWin(
+                                    id: string.from(wid),
+                                    domain: dom,
+                                    ws: s.active_ws,
+                                    placement: Tiled,
+                                    layer: take layer_s,
+                                    visible: is_vis,
+                                    focused: is_vis && wid == s.focused_id && !wm.input_locked_to_trusted(s),
+                                    tabbed: true,
+                                    col: ci,
+                                    tab_idx: ri,
+                                    tab_count: nw,
+                                    rect: r,
+                                    z: z_counter,
+                                ),
+                            )
+                            z_counter += 1u64
+                            ri += 1u64
+                        }
+                    } else {
+                        // Stack vertically inside column ci
+                        let avail_h = wm.sat_sub(work.h, total_row_gaps)
+                        let safe_y_pct = wm.clamp_u64(ws.split_y_pct, wm.MIN_SPLIT_PCT, wm.MAX_SPLIT_Y_PCT)
+                        let mut cur_y = work.y
+                        let mut ri = 0u64
+                        while ri < nw {
+                            let wid = string.from(col.windows[ri])
+                            let h = if ri + 1u64 == nw {
+                                wm.sat_sub(work.y + work.h, cur_y)
+                            } else if nw == 2u64 && ri == 0u64 {
+                                let raw_h = (avail_h * safe_y_pct) / 100u64
+                                let max_h = wm.sat_sub(avail_h, wm.MIN_FLOOR_PX)
+                                wm.clamp_u64(raw_h, wm.MIN_FLOOR_PX, order.max(wm.MIN_FLOOR_PX, max_h))
+                            } else {
+                                let rem = nw - ri
+                                let rem_h = wm.sat_sub(work.y + work.h, cur_y)
+                                let rem_gaps = (rem - 1u64) * wm.GAP_PX
+                                wm.sat_sub(rem_h, rem_gaps) / rem
+                            }
+                            let r = wm.Rect(x: cur_x, y: cur_y, w: col_w, h: h)
+                            if wid == "figments" { fig_rect = r }
+                            if wid == "vm_dev" { dev_rect = Some(r) }
+                            if wid == "activity" { act_rect = Some(r) }
+                            if wid == "web_untrusted" { web_rect = Some(r) }
+                            let dom = win_domain_of(s, wid)
+                            list.push(
+                                mut placements,
+                                wm.PlacedWin(
+                                    id: string.from(wid),
+                                    domain: dom,
+                                    ws: s.active_ws,
+                                    placement: Tiled,
+                                    layer: "tiled",
+                                    visible: true,
+                                    focused: wid == s.focused_id && !wm.input_locked_to_trusted(s),
+                                    tabbed: false,
+                                    col: ci,
+                                    tab_idx: ri,
+                                    tab_count: nw,
+                                    rect: r,
+                                    z: z_counter,
+                                ),
+                            )
+                            z_counter += 1u64
+                            cur_y = cur_y + h + wm.GAP_PX
+                            ri += 1u64
+                        }
+                    }
+                }
+                cur_x = cur_x + col_w + wm.GAP_PX
+                ci += 1u64
+            }
+        }
+    }
+
+    // Floating windows on active workspace (strictly above tiled layer, z = 100+)
+    let mut flt_z = 100u64
+    let mut fi = 0u64
+    while fi < list.len(ws.floating_order) {
+        let wid = string.from(ws.floating_order[fi])
+        if let Some(widx) = wm.find_win_idx(s.windows, wid) {
+            let rec = s.windows[widx]
+            let r = clamp_float_rect(rec.float_geom, sw, sh, work)
+            if wid == "figments" { fig_rect = r }
+            if wid == "vm_dev" { dev_rect = Some(r) }
+            if wid == "activity" { act_rect = Some(r) }
+            if wid == "web_untrusted" { web_rect = Some(r) }
+            list.push(
+                mut placements,
+                wm.PlacedWin(
+                    id: string.from(wid),
+                    domain: rec.domain,
+                    ws: rec.ws,
+                    placement: Floating,
+                    layer: "floating",
+                    visible: true,
+                    focused: wid == s.focused_id && !wm.input_locked_to_trusted(s),
+                    tabbed: false,
+                    col: 0u64,
+                    tab_idx: 0u64,
+                    tab_count: 1u64,
+                    rect: r,
+                    z: flt_z,
+                ),
+            )
+            flt_z += 1u64
+        }
+        fi += 1u64
+    }
+
+    // Visible Scratchpad window (topmost floating overlay, strictly below chrome & trusted lock)
+    if let Some(sp_id) = s.scratchpad_visible {
+        if let Some(widx) = wm.find_win_idx(s.windows, sp_id) {
+            let rec = s.windows[widx]
+            let r = clamp_float_rect(rec.float_geom, sw, sh, work)
+            if sp_id == "vm_dev" { dev_rect = Some(r) }
+            if sp_id == "activity" { act_rect = Some(r) }
+            if sp_id == "web_untrusted" { web_rect = Some(r) }
+            list.push(
+                mut placements,
+                wm.PlacedWin(
+                    id: string.from(sp_id),
+                    domain: rec.domain,
+                    ws: s.active_ws,
+                    placement: Scratchpad,
+                    layer: "floating",
+                    visible: true,
+                    focused: sp_id == s.focused_id && !wm.input_locked_to_trusted(s),
+                    tabbed: false,
+                    col: 0u64,
+                    tab_idx: 0u64,
+                    tab_count: 1u64,
+                    rect: r,
+                    z: flt_z,
+                ),
+            )
+        }
+    }
+
+    wm.Layout(
+        figments: fig_rect,
+        vm_dev: dev_rect,
+        activity: act_rect,
+        web: web_rect,
+        ceremony: ceremony_rect,
+        display_too_small: display_too_small,
+        placements: take placements,
+        tab_bars: take tab_bars,
+    )
+}
+
+// ── Serialization Helpers ─────────────────────────────────────────────────────
+
+pub fn domain_name(d: wm.Domain) -> String {
+    match d {
+        Figments => "figments",
+        VmDev => "vm_dev",
+        Activity => "activity",
+        WebUntrusted => "web_untrusted",
+        NativeUnit => "native_unit",
+        TrustedChrome => "trusted_chrome",
+    }
+}
+
+pub fn placement_name(p: wm.WinPlacement) -> String {
+    match p {
+        Tiled => "tiled",
+        Floating => "floating",
+        Scratchpad => "scratchpad",
+    }
+}
+
+pub fn room_name(r: wm.Room) -> String {
+    match r {
+        Darkroom => "darkroom",
+        Daylight => "daylight",
+    }
+}
+
+pub fn effect_status_name(st: wm.EffectStatus) -> String {
+    match st {
+        Empty => "empty",
+        Staged => "staged",
+        Approved => "approved",
+        Denied => "denied",
+    }
+}
+
+fn json_quote(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+fn rect_json(r: wm.Rect) -> String {
+    "{\"x\":\(r.x),\"y\":\(r.y),\"w\":\(r.w),\"h\":\(r.h)}"
+}
+
+fn opt_rect_json(opt: Option[wm.Rect]) -> String {
+    match opt {
+        Some(r) => rect_json(r),
+        None => "null",
+    }
+}
+
+fn opt_str_json(opt: Option[String]) -> String {
+    match opt {
+        Some(v) => json_quote(v),
+        None => "null",
+    }
+}
+
+fn render_workspaces_json(s: wm.WmState) -> String {
+    let mut out = string.from("[")
+    let mut i = 0u64
+    while i < list.len(s.workspaces) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        let ws = s.workspaces[i]
+        let mut wcount = list.len(ws.floating_order)
+        let mut ci = 0u64
+        while ci < list.len(ws.cols) {
+            wcount += list.len(ws.cols[ci].windows)
+            ci += 1u64
+        }
+        let is_act = i == s.active_ws
+        let has_fs = ws.fullscreen != None
+        let num = i + 1u64
+        string.push(
+            mut out,
+            "{\"id\":\(num),\"name\":\(json_quote(ws.name)),\"window_count\":\(wcount),\"col_count\":\(list.len(ws.cols)),\"active\":\(is_act),\"has_fullscreen\":\(has_fs)}",
+        )
+        i += 1u64
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+fn render_placements_json(xs: List[wm.PlacedWin]) -> String {
+    let mut out = string.from("[")
+    let mut i = 0u64
+    while i < list.len(xs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        let p = xs[i]
+        let ws_num = p.ws + 1u64
+        string.push(
+            mut out,
+            "{\"id\":\(json_quote(p.id)),\"domain\":\"\(domain_name(p.domain))\",\"ws\":\(ws_num),\"placement\":\"\(placement_name(p.placement))\",\"layer\":\"\(p.layer)\",\"visible\":\(p.visible),\"focused\":\(p.focused),\"tabbed\":\(p.tabbed),\"col\":\(p.col),\"tab_idx\":\(p.tab_idx),\"tab_count\":\(p.tab_count),\"x\":\(p.rect.x),\"y\":\(p.rect.y),\"w\":\(p.rect.w),\"h\":\(p.rect.h),\"z\":\(p.z)}",
+        )
+        i += 1u64
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+fn render_tab_bars_json(bars: List[wm.TabBar], focused_id: String, locked: bool) -> String {
+    let mut out = string.from("[")
+    let mut i = 0u64
+    while i < list.len(bars) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        let b = bars[i]
+        string.push(
+            mut out,
+            "{\"col\":\(b.col),\"x\":\(b.rect.x),\"y\":\(b.rect.y),\"w\":\(b.rect.w),\"h\":\(b.rect.h),\"active_idx\":\(b.active_idx),\"tabs\":[",
+        )
+        let mut ti = 0u64
+        while ti < list.len(b.windows) {
+            if ti > 0u64 {
+                string.push(mut out, ",")
+            }
+            let wid = b.windows[ti]
+            let is_act = ti == b.active_idx
+            let is_foc = !locked && wid == focused_id
+            string.push(
+                mut out,
+                "{\"id\":\(json_quote(wid)),\"active\":\(is_act),\"focused\":\(is_foc)}",
+            )
+            ti += 1u64
+        }
+        string.push(mut out, "]}")
+        i += 1u64
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+pub fn render_scene_json(s: wm.WmState) -> String {
+    let layout = compute_layout(s)
+    let ws_num = s.active_ws + 1u64
+    let fs_opt = s.workspaces[s.active_ws].fullscreen
+    let locked = wm.input_locked_to_trusted(s)
+    let err_json = if string.byte_len(s.last_error) > 0u64 {
+        json_quote(s.last_error)
+    } else {
+        string.from("null")
+    }
+    let foc_str = if string.byte_len(s.focused_id) > 0u64 {
+        json_quote(s.focused_id)
+    } else {
+        json_quote(domain_name(s.focused))
+    }
+    "{\"w\":\(s.width),\"h\":\(s.height),\"split_x_pct\":\(s.split_x_pct),\"split_y_pct\":\(s.split_y_pct),\"room\":\"\(room_name(s.room))\",\"focused\":\(foc_str),\"focused_domain\":\"\(domain_name(s.focused))\",\"active_ws\":\(ws_num),\"fullscreen\":\(opt_str_json(fs_opt)),\"scratchpad_count\":\(list.len(s.scratchpad_order)),\"scratchpad_visible\":\(opt_str_json(s.scratchpad_visible)),\"display_too_small\":\(layout.display_too_small),\"sas\":\(s.sas_active),\"capture_allowed\":\(s.capture_allowed),\"agent_conn\":\(s.agent_conn_active),\"bank_spent_micros\":\(s.bank_spent_micros),\"bank_limit_micros\":\(s.bank_limit_micros),\"approved\":\(s.approved_count),\"denied\":\(s.denied_count),\"powerbox_transfers\":\(s.powerbox_transfers),\"error\":\(err_json),\"outbox\":{\"id\":\(s.outbox.id),\"digest\":\(s.outbox.digest),\"cost_micros\":\(s.outbox.cost_micros),\"status\":\"\(effect_status_name(s.outbox.status))\",\"target\":\(json_quote(s.outbox.target)),\"summary\":\(json_quote(s.outbox.summary))},\"layout\":{\"figments\":\(rect_json(layout.figments)),\"vm_dev\":\(opt_rect_json(layout.vm_dev)),\"activity\":\(opt_rect_json(layout.activity)),\"web\":\(opt_rect_json(layout.web)),\"ceremony\":\(opt_rect_json(layout.ceremony))},\"workspaces\":\(render_workspaces_json(s)),\"windows\":\(render_placements_json(layout.placements)),\"tab_bars\":\(render_tab_bars_json(layout.tab_bars, s.focused_id, locked))}\n"
+}
+

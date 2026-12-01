@@ -148,7 +148,14 @@ rustc_binary("hirsel_acp_bin") {
   output_name = "hirsel_acp"
   edition = "2024"
   source_root = "src/acp_daemon.rs"
-  sources = [ "src/acp_daemon.rs" ]
+  sources = [
+    "src/acp/completion.rs",
+    "src/acp/mod.rs",
+    "src/acp/rpc.rs",
+    "src/acp/state.rs",
+    "src/acp/vm_runner.rs",
+    "src/acp_daemon.rs",
+  ]
   deps = [
     ":fuchsia.hirsel.acp_rust",
     ":fuchsia.hirsel.egress_rust",
@@ -174,6 +181,10 @@ rustc_binary("hirsel_shell_bin") {
   output_name = "hirsel_shell"
   edition = "2024"
   source_root = "src/main.rs"
+  inputs = [
+    "assets/figments-index.html",
+    "assets/untrusted-web.html",
+  ]
   sources = [
     "src/acp_bridge.rs",
     "src/activity.rs",
@@ -182,15 +193,36 @@ rustc_binary("hirsel_shell_bin") {
     "src/eval_client.rs",
     "src/flatland_ui.rs",
     "src/hw.rs",
-    "src/instances.rs",
+    "src/instances/builtins.rs",
+    "src/instances/mod.rs",
     "src/js_client.rs",
     "src/main.rs",
-    "src/painter.rs",
+    "src/painter/chrome.rs",
+    "src/painter/mod.rs",
+    "src/painter/panes.rs",
     "src/places_client.rs",
     "src/repl.rs",
     "src/script.rs",
-    "src/shell.rs",
-    "src/sshd.rs",
+    "src/session/events.rs",
+    "src/session/http.rs",
+    "src/session/http_routes.rs",
+    "src/session/init.rs",
+    "src/session/input.rs",
+    "src/session/live_ops.rs",
+    "src/session/mcp.rs",
+    "src/session/mod.rs",
+    "src/session/scene.rs",
+    "src/session/shell_exec.rs",
+    "src/session/units.rs",
+    "src/session/web_views.rs",
+    "src/shell/format.rs",
+    "src/shell/mod.rs",
+    "src/shell/parser.rs",
+    "src/shell/pipeline.rs",
+    "src/sshd/crypto.rs",
+    "src/sshd/line_editor.rs",
+    "src/sshd/mod.rs",
+    "src/sshd/transport.rs",
     "src/ui_fonts.rs",
     "src/vm_client.rs",
     "src/vt100.rs",

@@ -1,0 +1,523 @@
+// Window placement, column, workspace, floating, and fullscreen tree operations.
+
+// ── Window Placement & Tree Operations ────────────────────────────────────────
+
+pub fn detach_win_from_ws(mut s: wm.WmState, id: String, ws_idx: u64) {
+    if ws_idx >= list.len(s.workspaces) {
+        return
+    }
+    let _ = wm.remove_str(mut s.workspaces[ws_idx].floating_order, id)
+    let mut ci = 0u64
+    while ci < list.len(s.workspaces[ws_idx].cols) {
+        if wm.remove_str(mut s.workspaces[ws_idx].cols[ci].windows, id) {
+            break
+        }
+        ci += 1u64
+    }
+    let fs_match = match s.workspaces[ws_idx].fullscreen {
+        Some(fs_id) => fs_id == id,
+        None => false,
+    }
+    if fs_match {
+        s.workspaces[ws_idx].fullscreen = None
+    }
+    wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+}
+
+pub fn insert_win_tiled_in_ws(mut s: wm.WmState, id: String, ws_idx: u64, prefer_col: u64, prefer_idx: u64) {
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    if nc == 0u64 {
+        let mut col_wins: List[String] = list.new()
+        list.push(mut col_wins, string.from(id))
+        list.push(mut s.workspaces[ws_idx].cols, wm.Column(windows: take col_wins, tabbed: false, active_idx: 0u64))
+        s.workspaces[ws_idx].col_ratios = wm.default_col_ratios(1u64)
+        return
+    }
+    // On Studio (ws 0) when only column 0 exists (figments), opening a 2nd window creates column 1 (58/42 master-stack!).
+    // On any workspace when 1 col exists with 1 window, opening a 2nd window creates column 1.
+    if nc == 1u64 && prefer_col > 0u64 {
+        let mut col_wins: List[String] = list.new()
+        list.push(mut col_wins, string.from(id))
+        list.push(mut s.workspaces[ws_idx].cols, wm.Column(windows: take col_wins, tabbed: false, active_idx: 0u64))
+        let rx = wm.clamp_u64(s.split_x_pct, wm.MIN_SPLIT_PCT, wm.MAX_SPLIT_X_PCT)
+        let mut ratios: List[u64] = list.new()
+        list.push(mut ratios, rx)
+        list.push(mut ratios, 100u64 - rx)
+        s.workspaces[ws_idx].col_ratios = take ratios
+        return
+    }
+    let target_col = if prefer_col < nc { prefer_col } else { nc - 1u64 }
+    let col_len = list.len(s.workspaces[ws_idx].cols[target_col].windows)
+    let ins_idx = if prefer_idx <= col_len { prefer_idx } else { col_len }
+    list.insert(mut s.workspaces[ws_idx].cols[target_col].windows, ins_idx, string.from(id))
+    s.workspaces[ws_idx].cols[target_col].active_idx = ins_idx
+}
+
+pub fn add_window(mut s: wm.WmState, id: String, domain: wm.Domain, floating: bool, target_ws: u64) {
+    if string.byte_len(id) == 0u64 || id == "trusted_chrome" {
+        return
+    }
+    if wm.win_exists(s, id) {
+        return
+    }
+    let ws_idx = wm.clamp_u64(target_ws, 0u64, wm.WS_COUNT - 1u64)
+    let work = wm.work_area(s.width, s.height)
+    let fcount = list.len(s.workspaces[ws_idx].floating_order)
+    let fgeom = wm.default_float_geom(work, fcount)
+
+    // Default tiled column: col 1 when col 0 exists (preserves 58/42 Studio Master-Stack), else col 0.
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    let pref_col = if nc == 0u64 { 0u64 } else { 1u64 }
+    let placement: wm.WinPlacement = if floating { Floating } else { Tiled }
+
+    list.push(
+        mut s.windows,
+        wm.WinRecord(
+            id: string.from(id),
+            domain: domain,
+            ws: ws_idx,
+            placement: placement,
+            float_geom: fgeom,
+            restore_to_floating: false,
+            restore_col: pref_col,
+            restore_idx: 999u64,
+        ),
+    )
+
+    if floating {
+        list.push(mut s.workspaces[ws_idx].floating_order, string.from(id))
+    } else {
+        insert_win_tiled_in_ws(mut s, id, ws_idx, pref_col, 999u64)
+    }
+
+    // Clear fullscreen on active workspace if a new window is added interactively so user sees it
+    if ws_idx == s.active_ws {
+        s.workspaces[ws_idx].fullscreen = None
+        wm.push_focus_mru(mut s.focus_stack, id)
+    }
+}
+
+pub fn remove_window(mut s: wm.WmState, id: String) {
+    // Figments is pinned on Studio and cannot be destroyed
+    if id == "figments" {
+        return
+    }
+    let Some(widx) = wm.find_win_idx(s.windows, id) else {
+        return
+    }
+    let rec_ws = s.windows[widx].ws
+    detach_win_from_ws(mut s, id, rec_ws)
+    let _ = wm.remove_str(mut s.scratchpad_order, id)
+    let sp_match = match s.scratchpad_visible {
+        Some(sp) => sp == id,
+        None => false,
+    }
+    if sp_match {
+        s.scratchpad_visible = None
+    }
+    let _ = wm.remove_str(mut s.focus_stack, id)
+    let _ = list.remove(mut s.windows, widx)
+}
+
+pub fn resolve_target_id(s: wm.WmState, id: String) -> String {
+    if string.byte_len(id) > 0u64 {
+        string.from(id)
+    } else {
+        string.from(s.focused_id)
+    }
+}
+
+pub fn focus_window_internal(mut s: wm.WmState, id: String) {
+    if string.byte_len(id) == 0u64 || id == "trusted_chrome" {
+        return
+    }
+    let Some(widx) = wm.find_win_idx(s.windows, id) else {
+        return
+    }
+    let rec_ws = s.windows[widx].ws
+    let rec_pl = s.windows[widx].placement
+    match rec_pl {
+        Scratchpad => {
+            s.scratchpad_visible = Some(string.from(id))
+            wm.push_focus_mru(mut s.focus_stack, id)
+        },
+        Floating => {
+            s.active_ws = rec_ws
+            s.workspaces[rec_ws].fullscreen = None
+            // Raise floating window to top of floating_order
+            let _ = wm.remove_str(mut s.workspaces[rec_ws].floating_order, id)
+            list.push(mut s.workspaces[rec_ws].floating_order, string.from(id))
+            wm.push_focus_mru(mut s.focus_stack, id)
+        },
+        Tiled => {
+            s.active_ws = rec_ws
+            // If another window is fullscreen on this workspace, exit fullscreen so user sees target
+            let clear_fs = match s.workspaces[rec_ws].fullscreen {
+                Some(fs_id) => fs_id != id,
+                None => false,
+            }
+            if clear_fs {
+                s.workspaces[rec_ws].fullscreen = None
+            }
+            wm.push_focus_mru(mut s.focus_stack, id)
+            wm.sync_active_tab_for_focus(mut s, id)
+        },
+    }
+}
+
+pub fn toggle_float_window(mut s: wm.WmState, target_raw: String) {
+    let id = resolve_target_id(s, target_raw)
+    if string.byte_len(id) == 0u64 || id == "trusted_chrome" {
+        return
+    }
+    let Some(widx) = wm.find_win_idx(s.windows, id) else {
+        return
+    }
+    let ws_idx = s.windows[widx].ws
+    let rec_pl = s.windows[widx].placement
+    let saved_col = s.windows[widx].restore_col
+    let saved_idx = s.windows[widx].restore_idx
+    match rec_pl {
+        Tiled => {
+            // Save column + row hint before floating
+            let (rc, ri) = match wm.find_win_in_cols(s.workspaces[ws_idx], id) {
+                Some((c, r)) => (c, r),
+                None => (1u64, 0u64),
+            }
+            detach_win_from_ws(mut s, id, ws_idx)
+            s.windows[widx].placement = Floating
+            s.windows[widx].restore_col = rc
+            s.windows[widx].restore_idx = ri
+            s.windows[widx].restore_to_floating = false
+            list.push(mut s.workspaces[ws_idx].floating_order, string.from(id))
+            wm.push_focus_mru(mut s.focus_stack, id)
+        },
+        Floating => {
+            detach_win_from_ws(mut s, id, ws_idx)
+            s.windows[widx].placement = Tiled
+            s.windows[widx].restore_to_floating = false
+            insert_win_tiled_in_ws(mut s, id, ws_idx, saved_col, saved_idx)
+            wm.push_focus_mru(mut s.focus_stack, id)
+        },
+        Scratchpad => {
+            // Promote scratchpad window into floating on active workspace
+            let _ = wm.remove_str(mut s.scratchpad_order, id)
+            let sp_match = match s.scratchpad_visible {
+                Some(sp) => sp == id,
+                None => false,
+            }
+            if sp_match {
+                s.scratchpad_visible = None
+            }
+            s.windows[widx].ws = s.active_ws
+            s.windows[widx].placement = Floating
+            s.windows[widx].restore_to_floating = false
+            list.push(mut s.workspaces[s.active_ws].floating_order, string.from(id))
+            wm.push_focus_mru(mut s.focus_stack, id)
+        },
+    }
+}
+
+pub fn toggle_fullscreen_window(mut s: wm.WmState, target_raw: String) {
+    let id = resolve_target_id(s, target_raw)
+    if string.byte_len(id) == 0u64 || id == "trusted_chrome" {
+        return
+    }
+    let Some(widx) = wm.find_win_idx(s.windows, id) else {
+        return
+    }
+    let ws_idx = s.active_ws
+    let same_fs = match s.workspaces[ws_idx].fullscreen {
+        Some(cur_fs) => cur_fs == id,
+        None => false,
+    }
+    if same_fs {
+        s.workspaces[ws_idx].fullscreen = None
+        // restore_to_floating stays intact automatically because fullscreen is a presentation override
+        wm.push_focus_mru(mut s.focus_stack, id)
+        return
+    }
+    if s.windows[widx].ws == ws_idx {
+        let is_flt = match s.windows[widx].placement {
+            Floating => true,
+            _ => false,
+        }
+        s.windows[widx].restore_to_floating = is_flt
+        s.workspaces[ws_idx].fullscreen = Some(string.from(id))
+        wm.push_focus_mru(mut s.focus_stack, id)
+    }
+}
+
+pub fn active_ws_window_ring(s: wm.WmState) -> List[String] {
+    let ws = s.workspaces[s.active_ws]
+    let mut ring: List[String] = list.new()
+    let mut ci = 0u64
+    while ci < list.len(ws.cols) {
+        let mut ri = 0u64
+        while ri < list.len(ws.cols[ci].windows) {
+            list.push(mut ring, string.from(ws.cols[ci].windows[ri]))
+            ri += 1u64
+        }
+        ci += 1u64
+    }
+    let mut fi = 0u64
+    while fi < list.len(ws.floating_order) {
+        list.push(mut ring, string.from(ws.floating_order[fi]))
+        fi += 1u64
+    }
+    if let Some(sp) = s.scratchpad_visible {
+        list.push(mut ring, string.from(sp))
+    }
+    take ring
+}
+
+pub fn focus_direction(mut s: wm.WmState, dir: u64) {
+    let ws_idx = s.active_ws
+    if s.workspaces[ws_idx].fullscreen != None {
+        return
+    }
+    let cur = string.from(s.focused_id)
+    let mut target = string.new()
+    match wm.find_win_in_cols(s.workspaces[ws_idx], cur) {
+        Some((ci, ri)) => {
+            let nc = list.len(s.workspaces[ws_idx].cols)
+            if dir == wm.DIR_LEFT {
+                if ci > 0u64 {
+                    let ai = s.workspaces[ws_idx].cols[ci - 1u64].active_idx
+                    target = string.from(s.workspaces[ws_idx].cols[ci - 1u64].windows[ai])
+                }
+            } else if dir == wm.DIR_RIGHT {
+                if ci + 1u64 < nc {
+                    let ai = s.workspaces[ws_idx].cols[ci + 1u64].active_idx
+                    target = string.from(s.workspaces[ws_idx].cols[ci + 1u64].windows[ai])
+                }
+            } else if dir == wm.DIR_UP {
+                if ri > 0u64 {
+                    target = string.from(s.workspaces[ws_idx].cols[ci].windows[ri - 1u64])
+                }
+            } else if dir == wm.DIR_DOWN {
+                let n = list.len(s.workspaces[ws_idx].cols[ci].windows)
+                if ri + 1u64 < n {
+                    target = string.from(s.workspaces[ws_idx].cols[ci].windows[ri + 1u64])
+                }
+            }
+        },
+        None => {
+            let flen = list.len(s.workspaces[ws_idx].floating_order)
+            if flen > 1u64 {
+                if let Some(idx) = wm.find_str_idx(s.workspaces[ws_idx].floating_order, cur) {
+                    let next_idx = if dir == wm.DIR_LEFT || dir == wm.DIR_UP {
+                        if idx > 0u64 { idx - 1u64 } else { flen - 1u64 }
+                    } else {
+                        (idx + 1u64) % flen
+                    }
+                    target = string.from(s.workspaces[ws_idx].floating_order[next_idx])
+                }
+            }
+        },
+    }
+    if string.byte_len(target) > 0u64 {
+        focus_window_internal(mut s, target)
+    }
+}
+
+pub fn move_win_column(mut s: wm.WmState, dir: u64) {
+    let ws_idx = s.active_ws
+    if s.workspaces[ws_idx].fullscreen != None {
+        return
+    }
+    let cur = string.from(s.focused_id)
+    let Some((ci, _ri)) = wm.find_win_in_cols(s.workspaces[ws_idx], cur) else {
+        return
+    }
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    if dir == wm.DIR_LEFT {
+        if ci > 0u64 {
+            let _ = wm.remove_str(mut s.workspaces[ws_idx].cols[ci].windows, cur)
+            list.push(mut s.workspaces[ws_idx].cols[ci - 1u64].windows, string.from(cur))
+            let new_idx = list.len(s.workspaces[ws_idx].cols[ci - 1u64].windows) - 1u64
+            s.workspaces[ws_idx].cols[ci - 1u64].active_idx = new_idx
+            wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+        } else if list.len(s.workspaces[ws_idx].cols[0u64].windows) > 1u64 && nc < wm.MAX_COLS {
+            // Split off to a new column 0 on the left
+            let _ = wm.remove_str(mut s.workspaces[ws_idx].cols[0u64].windows, cur)
+            let mut new_col_wins: List[String] = list.new()
+            list.push(mut new_col_wins, string.from(cur))
+            list.insert(
+                mut s.workspaces[ws_idx].cols,
+                0u64,
+                wm.Column(windows: take new_col_wins, tabbed: false, active_idx: 0u64),
+            )
+            wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+        }
+    } else if dir == wm.DIR_RIGHT {
+        if ci + 1u64 < nc {
+            let _ = wm.remove_str(mut s.workspaces[ws_idx].cols[ci].windows, cur)
+            list.push(mut s.workspaces[ws_idx].cols[ci + 1u64].windows, string.from(cur))
+            let new_idx = list.len(s.workspaces[ws_idx].cols[ci + 1u64].windows) - 1u64
+            s.workspaces[ws_idx].cols[ci + 1u64].active_idx = new_idx
+            wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+        } else if list.len(s.workspaces[ws_idx].cols[ci].windows) > 1u64 && nc < wm.MAX_COLS {
+            // Create a new column on the right (up to MAX_COLS = 3)
+            let _ = wm.remove_str(mut s.workspaces[ws_idx].cols[ci].windows, cur)
+            let mut new_col_wins: List[String] = list.new()
+            list.push(mut new_col_wins, string.from(cur))
+            list.push(
+                mut s.workspaces[ws_idx].cols,
+                wm.Column(windows: take new_col_wins, tabbed: false, active_idx: 0u64),
+            )
+            wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+        }
+    }
+    wm.push_focus_mru(mut s.focus_stack, cur)
+}
+
+pub fn swap_win_direction(mut s: wm.WmState, dir: u64) {
+    let ws_idx = s.active_ws
+    if s.workspaces[ws_idx].fullscreen != None {
+        return
+    }
+    let cur = string.from(s.focused_id)
+    let Some((ci, ri)) = wm.find_win_in_cols(s.workspaces[ws_idx], cur) else {
+        return
+    }
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    if dir == wm.DIR_UP && ri > 0u64 {
+        let other = string.from(s.workspaces[ws_idx].cols[ci].windows[ri - 1u64])
+        s.workspaces[ws_idx].cols[ci].windows[ri - 1u64] = string.from(cur)
+        s.workspaces[ws_idx].cols[ci].windows[ri] = take other
+        s.workspaces[ws_idx].cols[ci].active_idx = ri - 1u64
+    } else if dir == wm.DIR_DOWN && ri + 1u64 < list.len(s.workspaces[ws_idx].cols[ci].windows) {
+        let other = string.from(s.workspaces[ws_idx].cols[ci].windows[ri + 1u64])
+        s.workspaces[ws_idx].cols[ci].windows[ri + 1u64] = string.from(cur)
+        s.workspaces[ws_idx].cols[ci].windows[ri] = take other
+        s.workspaces[ws_idx].cols[ci].active_idx = ri + 1u64
+    } else if dir == wm.DIR_LEFT && ci > 0u64 {
+        let ti = s.workspaces[ws_idx].cols[ci - 1u64].active_idx
+        let other = string.from(s.workspaces[ws_idx].cols[ci - 1u64].windows[ti])
+        s.workspaces[ws_idx].cols[ci - 1u64].windows[ti] = string.from(cur)
+        s.workspaces[ws_idx].cols[ci].windows[ri] = take other
+    } else if dir == wm.DIR_RIGHT && ci + 1u64 < nc {
+        let ti = s.workspaces[ws_idx].cols[ci + 1u64].active_idx
+        let other = string.from(s.workspaces[ws_idx].cols[ci + 1u64].windows[ti])
+        s.workspaces[ws_idx].cols[ci + 1u64].windows[ti] = string.from(cur)
+        s.workspaces[ws_idx].cols[ci].windows[ri] = take other
+    }
+    wm.push_focus_mru(mut s.focus_stack, cur)
+}
+
+pub fn swap_master(mut s: wm.WmState) {
+    let ws_idx = s.active_ws
+    let cur = string.from(s.focused_id)
+    let Some((ci, ri)) = wm.find_win_in_cols(s.workspaces[ws_idx], cur) else {
+        return
+    }
+    if ci == 0u64 && ri == 0u64 {
+        return
+    }
+    let master = string.from(s.workspaces[ws_idx].cols[0u64].windows[0u64])
+    s.workspaces[ws_idx].cols[0u64].windows[0u64] = string.from(cur)
+    s.workspaces[ws_idx].cols[ci].windows[ri] = take master
+    s.workspaces[ws_idx].cols[0u64].active_idx = 0u64
+    wm.push_focus_mru(mut s.focus_stack, cur)
+}
+
+pub fn adjust_col_ratio(mut s: wm.WmState, col: u64, new_pct_raw: u64) {
+    let ws_idx = s.active_ws
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    if nc < 2u64 {
+        let clamped = wm.clamp_u64(new_pct_raw, wm.MIN_SPLIT_PCT, wm.MAX_SPLIT_X_PCT)
+        s.split_x_pct = clamped
+        return
+    }
+    let clamped = wm.clamp_u64(new_pct_raw, wm.MIN_SPLIT_PCT, wm.MAX_SPLIT_X_PCT)
+    if nc == 2u64 {
+        s.workspaces[ws_idx].col_ratios[0u64] = clamped
+        s.workspaces[ws_idx].col_ratios[1u64] = 100u64 - clamped
+        s.split_x_pct = clamped
+    } else if nc == 3u64 {
+        if col == 0u64 {
+            let c0 = wm.clamp_u64(new_pct_raw, wm.MIN_SPLIT_PCT, 60u64)
+            let rem = 100u64 - c0
+            let c1 = rem / 2u64
+            let c2 = rem - c1
+            s.workspaces[ws_idx].col_ratios[0u64] = c0
+            s.workspaces[ws_idx].col_ratios[1u64] = c1
+            s.workspaces[ws_idx].col_ratios[2u64] = c2
+            s.split_x_pct = c0
+        } else {
+            let c0 = s.workspaces[ws_idx].col_ratios[0u64]
+            let rem = wm.sat_sub(100u64, c0)
+            let max_c1 = wm.sat_sub(rem, wm.MIN_SPLIT_PCT)
+            let c1 = wm.clamp_u64(new_pct_raw, wm.MIN_SPLIT_PCT, order.max(wm.MIN_SPLIT_PCT, max_c1))
+            let c2 = wm.sat_sub(rem, c1)
+            if c2 >= wm.MIN_SPLIT_PCT {
+                s.workspaces[ws_idx].col_ratios[1u64] = c1
+                s.workspaces[ws_idx].col_ratios[2u64] = c2
+            }
+        }
+    }
+}
+
+pub fn apply_layout_preset(mut s: wm.WmState, preset: u64) {
+    let ws_idx = s.active_ws
+    let nc = list.len(s.workspaces[ws_idx].cols)
+    if nc == 0u64 {
+        return
+    }
+    // Collect all tiled windows in order
+    let mut all: List[String] = list.new()
+    let mut ci = 0u64
+    while ci < nc {
+        let mut ri = 0u64
+        while ri < list.len(s.workspaces[ws_idx].cols[ci].windows) {
+            list.push(mut all, string.from(s.workspaces[ws_idx].cols[ci].windows[ri]))
+            ri += 1u64
+        }
+        ci += 1u64
+    }
+    let total = list.len(all)
+    if total == 0u64 {
+        return
+    }
+    let mut new_cols: List[wm.Column] = list.new()
+    if preset == wm.PRESET_MONOCLE {
+        list.push(mut new_cols, wm.Column(windows: take all, tabbed: true, active_idx: 0u64))
+        s.workspaces[ws_idx].cols = take new_cols
+        s.workspaces[ws_idx].col_ratios = wm.default_col_ratios(1u64)
+    } else if preset == wm.PRESET_MASTER {
+        let mut c0: List[String] = list.new()
+        list.push(mut c0, string.from(all[0u64]))
+        list.push(mut new_cols, wm.Column(windows: take c0, tabbed: false, active_idx: 0u64))
+        if total > 1u64 {
+            let mut c1: List[String] = list.new()
+            let mut i = 1u64
+            while i < total {
+                list.push(mut c1, string.from(all[i]))
+                i += 1u64
+            }
+            list.push(mut new_cols, wm.Column(windows: take c1, tabbed: false, active_idx: 0u64))
+        }
+        let n_new = list.len(new_cols)
+        s.workspaces[ws_idx].cols = take new_cols
+        s.workspaces[ws_idx].col_ratios = wm.default_col_ratios(n_new)
+    } else {
+        // PRESET_COLUMNS: up to 3 balanced columns, untabbed
+        let target_c = order.min(total, wm.MAX_COLS)
+        let mut k = 0u64
+        while k < target_c {
+            list.push(mut new_cols, wm.Column(windows: list.new(), tabbed: false, active_idx: 0u64))
+            k += 1u64
+        }
+        let mut i = 0u64
+        while i < total {
+            let slot = if i < target_c { i } else { target_c - 1u64 }
+            list.push(mut new_cols[slot].windows, string.from(all[i]))
+            i += 1u64
+        }
+        s.workspaces[ws_idx].cols = take new_cols
+        s.workspaces[ws_idx].col_ratios = wm.default_col_ratios(target_c)
+    }
+    wm.normalize_ws_cols(mut s.workspaces[ws_idx])
+}
+

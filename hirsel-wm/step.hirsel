@@ -1,0 +1,638 @@
+// Hirsel-OS Pure-Hirsel Tiling & Floating Window Manager — State Machine (`step`)
+//
+// Pure `step(prev, event) -> next` transition function plus security-invariant
+// recomputation (`recompute_security`). Extracted from `wm.hirsel`.
+
+fn recompute_security(mut s: wm.WmState) {
+    let mut wi = 0u64
+    while wi < list.len(s.workspaces) {
+        wm.normalize_ws_cols(mut s.workspaces[wi])
+        // Clear stale fullscreen target if window vanished or moved off workspace
+        let fs_invalid = match s.workspaces[wi].fullscreen {
+            Some(fs_id) => {
+                let valid = match wm.find_win_idx(s.windows, fs_id) {
+                    Some(idx) => s.windows[idx].ws == wi && match s.windows[idx].placement {
+                        Scratchpad => false,
+                        _ => true,
+                    },
+                    None => false,
+                }
+                !valid
+            },
+            None => false,
+        }
+        if fs_invalid {
+            s.workspaces[wi].fullscreen = None
+        }
+        wi += 1u64
+    }
+
+    // Clear stale scratchpad_visible
+    let sp_invalid = match s.scratchpad_visible {
+        Some(sp_id) => wm.find_str_idx(s.scratchpad_order, sp_id) == None,
+        None => false,
+    }
+    if sp_invalid {
+        s.scratchpad_visible = None
+    }
+
+    wm.sync_derived_fields(mut s)
+
+    if s.sas_active || wm.ceremony_active(s) {
+        s.focused = TrustedChrome
+        s.focused_id = "trusted_chrome"
+        s.capture_allowed = false
+        return
+    }
+
+    s.capture_allowed = true
+    let ws_idx = s.active_ws
+
+    // If active workspace has a fullscreen window, focus is pinned to it
+    if let Some(fs_id) = s.workspaces[ws_idx].fullscreen {
+        s.focused_id = string.from(fs_id)
+        if let Some(idx) = wm.find_win_idx(s.windows, fs_id) {
+            s.focused = s.windows[idx].domain
+        } else {
+            s.focused = Figments
+        }
+        return
+    }
+
+    // Otherwise pick the most-recently-focused visible window on the active workspace (or visible scratchpad)
+    let mut chosen = string.new()
+    let mut i = 0u64
+    while i < list.len(s.focus_stack) {
+        let cand = string.from(s.focus_stack[i])
+        if wm.is_win_on_active_ws(s, cand) {
+            chosen = take cand
+            break
+        }
+        i += 1u64
+    }
+
+    // Fallback: scan floating_order (topmost first), then cols
+    if string.byte_len(chosen) == 0u64 {
+        let flen = list.len(s.workspaces[ws_idx].floating_order)
+        if flen > 0u64 {
+            chosen = string.from(s.workspaces[ws_idx].floating_order[flen - 1u64])
+        } else if list.len(s.workspaces[ws_idx].cols) > 0u64 {
+            let col0 = s.workspaces[ws_idx].cols[0u64]
+            if list.len(col0.windows) > 0u64 {
+                chosen = string.from(col0.windows[col0.active_idx])
+            }
+        }
+    }
+
+    if string.byte_len(chosen) == 0u64 {
+        s.focused_id = ""
+        s.focused = Figments
+    } else {
+        s.focused_id = string.from(chosen)
+        wm.sync_active_tab_for_focus(mut s, chosen)
+        if let Some(idx) = wm.find_win_idx(s.windows, chosen) {
+            s.focused = s.windows[idx].domain
+        } else {
+            s.focused = Figments
+        }
+    }
+}
+
+fn domain_visible(s: wm.WmState, d: wm.Domain) -> bool {
+    match d {
+        TrustedChrome => wm.input_locked_to_trusted(s),
+        Figments => wm.win_exists(s, "figments"),
+        VmDev => wm.win_exists(s, "vm_dev"),
+        Activity => wm.win_exists(s, "activity"),
+        WebUntrusted => wm.win_exists(s, "web_untrusted"),
+        NativeUnit => true,
+    }
+}
+
+fn clip_of(s: wm.WmState, d: wm.Domain) -> u64 {
+    match d {
+        Figments => s.clip_figments,
+        VmDev => s.clip_dev,
+        Activity => 0u64,
+        WebUntrusted => s.clip_web,
+        NativeUnit => 0u64,
+        TrustedChrome => 0u64,
+    }
+}
+
+// ── State Transition Function ─────────────────────────────────────────────────
+
+pub fn step(take prev: wm.WmState, take ev: wm.Event) -> wm.WmState {
+    let mut s = take prev
+    s.last_error = ""
+    let locked = wm.input_locked_to_trusted(s)
+
+    match take ev {
+        // System events: always allowed even while locked!
+        Resize(w: w, h: h) => {
+            s.width = wm.safe_screen_w(w)
+            s.height = wm.safe_screen_h(h)
+        },
+        WinRemove(id: take id) => {
+            tree.remove_window(mut s, id)
+        },
+        RecordError(msg: take msg) => {
+            s.last_error = take msg
+        },
+
+        // Security & Trusted Path events
+        ToggleSas => {
+            s.sas_active = !s.sas_active
+        },
+        CloseSas => {
+            s.sas_active = false
+        },
+        StageEffect(id: id, digest: digest, cost_micros: cost_micros, target: take target, summary: take summary) => {
+            let can_stage = s.agent_conn_active
+                && !wm.ceremony_active(s)
+                && cost_micros <= s.bank_limit_micros
+                && s.bank_spent_micros + cost_micros <= s.bank_limit_micros
+            if can_stage {
+                s.outbox = wm.OutboxItem(
+                    id: id,
+                    digest: digest,
+                    cost_micros: cost_micros,
+                    status: Staged,
+                    target: take target,
+                    summary: take summary,
+                )
+            } else {
+                s.denied_count += 1u64
+            }
+        },
+        ApproveEffect(id: id, digest: digest) => {
+            let matches_pending = wm.ceremony_active(s)
+                && s.agent_conn_active
+                && s.outbox.id == id
+                && s.outbox.digest == digest
+                && s.bank_spent_micros + s.outbox.cost_micros <= s.bank_limit_micros
+            if matches_pending {
+                s.bank_spent_micros += s.outbox.cost_micros
+                s.approved_count += 1u64
+                s.outbox.status = Approved
+                s.sas_active = false
+            } else if wm.ceremony_active(s) {
+                s.denied_count += 1u64
+                s.outbox.status = Denied
+                s.sas_active = false
+            }
+        },
+        DenyEffect => {
+            if wm.ceremony_active(s) {
+                s.denied_count += 1u64
+                s.outbox.status = Denied
+                s.sas_active = false
+            }
+        },
+        RevokeAgentConn => {
+            s.agent_conn_active = false
+            if wm.ceremony_active(s) {
+                s.denied_count += 1u64
+                s.outbox.status = Denied
+            }
+        },
+        RestoreAgentConn => {
+            s.agent_conn_active = true
+        },
+        ClientFocusRequest(d: d) => {
+            // Security invariant: untrusted client focus requests can NEVER steal focus.
+            let _ = d
+        },
+
+        // User & wm.Layout mutations: ALL gated on !locked (SAS / Ceremony blocks them without incrementing denied_count!)
+        SplitXLeft => {
+            if !locked {
+                let next_x = if s.split_x_pct > wm.MIN_SPLIT_PCT + wm.SPLIT_STEP_PCT {
+                    s.split_x_pct - wm.SPLIT_STEP_PCT
+                } else {
+                    wm.MIN_SPLIT_PCT
+                }
+                tree.adjust_col_ratio(mut s, 0u64, next_x)
+            }
+        },
+        SplitXRight => {
+            if !locked {
+                let next_x = order.min(s.split_x_pct + wm.SPLIT_STEP_PCT, wm.MAX_SPLIT_X_PCT)
+                tree.adjust_col_ratio(mut s, 0u64, next_x)
+            }
+        },
+        SplitYUp => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let cur_y = s.workspaces[ws_idx].split_y_pct
+                let next_y = if cur_y > wm.MIN_SPLIT_PCT + wm.SPLIT_STEP_PCT {
+                    cur_y - wm.SPLIT_STEP_PCT
+                } else {
+                    wm.MIN_SPLIT_PCT
+                }
+                s.workspaces[ws_idx].split_y_pct = next_y
+                s.split_y_pct = next_y
+            }
+        },
+        SplitYDown => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let next_y = order.min(s.workspaces[ws_idx].split_y_pct + wm.SPLIT_STEP_PCT, wm.MAX_SPLIT_Y_PCT)
+                s.workspaces[ws_idx].split_y_pct = next_y
+                s.split_y_pct = next_y
+            }
+        },
+        SplitReset => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let nc = list.len(s.workspaces[ws_idx].cols)
+                s.workspaces[ws_idx].col_ratios = wm.default_col_ratios(nc)
+                s.workspaces[ws_idx].split_y_pct = wm.DEFAULT_SPLIT_Y_PCT
+                s.split_x_pct = wm.DEFAULT_SPLIT_X_PCT
+                s.split_y_pct = wm.DEFAULT_SPLIT_Y_PCT
+            }
+        },
+        SetSplitX(pct: pct) => {
+            if !locked {
+                tree.adjust_col_ratio(mut s, 0u64, pct)
+            }
+        },
+        SetSplitY(pct: pct) => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let clamped = wm.clamp_u64(pct, wm.MIN_SPLIT_PCT, wm.MAX_SPLIT_Y_PCT)
+                s.workspaces[ws_idx].split_y_pct = clamped
+                s.split_y_pct = clamped
+            }
+        },
+        ToggleDev => {
+            if !locked {
+                if wm.win_exists(s, "vm_dev") {
+                    tree.remove_window(mut s, "vm_dev")
+                } else {
+                    tree.add_window(mut s, "vm_dev", VmDev, false, s.active_ws)
+                }
+            }
+        },
+        ToggleActivity => {
+            if !locked {
+                if wm.win_exists(s, "activity") {
+                    tree.remove_window(mut s, "activity")
+                } else {
+                    tree.add_window(mut s, "activity", Activity, false, s.active_ws)
+                }
+            }
+        },
+        ToggleWeb => {
+            if !locked {
+                if wm.win_exists(s, "web_untrusted") {
+                    tree.remove_window(mut s, "web_untrusted")
+                } else {
+                    tree.add_window(mut s, "web_untrusted", WebUntrusted, false, s.active_ws)
+                }
+            }
+        },
+        UserFocus(d: d) => {
+            if !locked {
+                let bid = wm.domain_to_builtin_id(d)
+                if string.byte_len(bid) > 0u64 && bid != "trusted_chrome" && wm.win_exists(s, bid) {
+                    tree.focus_window_internal(mut s, bid)
+                }
+            }
+        },
+        ToggleRoom => {
+            if !locked {
+                match s.room {
+                    Darkroom => { s.room = Daylight },
+                    Daylight => { s.room = Darkroom },
+                }
+            }
+        },
+        ClipCopy(d: d, tag: tag) => {
+            if !locked {
+                match d {
+                    Figments => { s.clip_figments = tag },
+                    VmDev => { s.clip_dev = tag },
+                    Activity => {},
+                    WebUntrusted => { s.clip_web = tag },
+                    NativeUnit => {},
+                    TrustedChrome => {},
+                }
+            }
+        },
+        PowerboxPaste(from: from, to: to) => {
+            let payload = clip_of(s, from)
+            if !locked && payload != 0u64 && from != to && domain_visible(s, to) {
+                match to {
+                    Figments => { s.clip_figments = payload },
+                    VmDev => { s.clip_dev = payload },
+                    Activity => {},
+                    WebUntrusted => { s.clip_web = payload },
+                    NativeUnit => {},
+                    TrustedChrome => {},
+                }
+                s.powerbox_transfers += 1u64
+            }
+        },
+        WinAdd(id: take id, domain: domain, floating: floating) => {
+            if !locked {
+                tree.add_window(mut s, id, domain, floating, s.active_ws)
+            }
+        },
+        FocusWin(id: take id) => {
+            if !locked {
+                tree.focus_window_internal(mut s, id)
+            }
+        },
+        FocusDir(dir: dir) => {
+            if !locked {
+                tree.focus_direction(mut s, dir)
+            }
+        },
+        FocusNext => {
+            if !locked {
+                let ring = tree.active_ws_window_ring(s)
+                let n = list.len(ring)
+                if n > 1u64 {
+                    let cur = string.from(s.focused_id)
+                    let idx = match wm.find_str_idx(ring, cur) {
+                        Some(i) => (i + 1u64) % n,
+                        None => 0u64,
+                    }
+                    let target = string.from(ring[idx])
+                    tree.focus_window_internal(mut s, target)
+                }
+            }
+        },
+        FocusPrev => {
+            if !locked {
+                let ring = tree.active_ws_window_ring(s)
+                let n = list.len(ring)
+                if n > 1u64 {
+                    let cur = string.from(s.focused_id)
+                    let idx = match wm.find_str_idx(ring, cur) {
+                        Some(i) => if i > 0u64 { i - 1u64 } else { n - 1u64 },
+                        None => 0u64,
+                    }
+                    let target = string.from(ring[idx])
+                    tree.focus_window_internal(mut s, target)
+                }
+            }
+        },
+        FocusLayerToggle => {
+            if !locked {
+                let ws_idx = s.active_ws
+                if s.workspaces[ws_idx].fullscreen == None {
+                    let cur = string.from(s.focused_id)
+                    let cur_is_floating = match wm.find_win_idx(s.windows, cur) {
+                        Some(i) => match s.windows[i].placement {
+                            Floating => true,
+                            Scratchpad => true,
+                            Tiled => false,
+                        },
+                        None => false,
+                    }
+                    let mut picked = string.new()
+                    if cur_is_floating {
+                        // Switch focus to MRU tiled window on active workspace
+                        let mut i = 0u64
+                        while i < list.len(s.focus_stack) {
+                            let cand = string.from(s.focus_stack[i])
+                            if let Some(wi) = wm.find_win_idx(s.windows, cand) {
+                                if s.windows[wi].ws == ws_idx {
+                                    match s.windows[wi].placement {
+                                        Tiled => {
+                                            picked = take cand
+                                            break
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                            i += 1u64
+                        }
+                        if string.byte_len(picked) == 0u64 && list.len(s.workspaces[ws_idx].cols) > 0u64 {
+                            let ai = s.workspaces[ws_idx].cols[0u64].active_idx
+                            if list.len(s.workspaces[ws_idx].cols[0u64].windows) > 0u64 {
+                                picked = string.from(s.workspaces[ws_idx].cols[0u64].windows[ai])
+                            }
+                        }
+                    } else {
+                        let flen = list.len(s.workspaces[ws_idx].floating_order)
+                        if flen > 0u64 {
+                            picked = string.from(s.workspaces[ws_idx].floating_order[flen - 1u64])
+                        } else if let Some(sp) = s.scratchpad_visible {
+                            picked = string.from(sp)
+                        }
+                    }
+                    if string.byte_len(picked) > 0u64 {
+                        tree.focus_window_internal(mut s, picked)
+                    }
+                }
+            }
+        },
+        MoveCol(dir: dir) => {
+            if !locked {
+                tree.move_win_column(mut s, dir)
+            }
+        },
+        SwapDir(dir: dir) => {
+            if !locked {
+                tree.swap_win_direction(mut s, dir)
+            }
+        },
+        SwapMaster => {
+            if !locked {
+                tree.swap_master(mut s)
+            }
+        },
+        ToggleColTabbed => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let cur = string.from(s.focused_id)
+                match wm.find_win_in_cols(s.workspaces[ws_idx], cur) {
+                    Some((ci, ri)) => {
+                        s.workspaces[ws_idx].cols[ci].tabbed = !s.workspaces[ws_idx].cols[ci].tabbed
+                        s.workspaces[ws_idx].cols[ci].active_idx = ri
+                    },
+                    None => {},
+                }
+            }
+        },
+        SelectTab(col: col, idx: idx) => {
+            if !locked {
+                let ws_idx = s.active_ws
+                if col < list.len(s.workspaces[ws_idx].cols) {
+                    let n = list.len(s.workspaces[ws_idx].cols[col].windows)
+                    if idx < n {
+                        let target = string.from(s.workspaces[ws_idx].cols[col].windows[idx])
+                        s.workspaces[ws_idx].cols[col].active_idx = idx
+                        tree.focus_window_internal(mut s, target)
+                    }
+                }
+            }
+        },
+        TabNext => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let cur = string.from(s.focused_id)
+                match wm.find_win_in_cols(s.workspaces[ws_idx], cur) {
+                    Some((ci, ri)) => {
+                        let n = list.len(s.workspaces[ws_idx].cols[ci].windows)
+                        if n > 1u64 {
+                            let nxt = (ri + 1u64) % n
+                            let target = string.from(s.workspaces[ws_idx].cols[ci].windows[nxt])
+                            s.workspaces[ws_idx].cols[ci].active_idx = nxt
+                            tree.focus_window_internal(mut s, target)
+                        }
+                    },
+                    None => {},
+                }
+            }
+        },
+        TabPrev => {
+            if !locked {
+                let ws_idx = s.active_ws
+                let cur = string.from(s.focused_id)
+                match wm.find_win_in_cols(s.workspaces[ws_idx], cur) {
+                    Some((ci, ri)) => {
+                        let n = list.len(s.workspaces[ws_idx].cols[ci].windows)
+                        if n > 1u64 {
+                            let prv = if ri > 0u64 { ri - 1u64 } else { n - 1u64 }
+                            let target = string.from(s.workspaces[ws_idx].cols[ci].windows[prv])
+                            s.workspaces[ws_idx].cols[ci].active_idx = prv
+                            tree.focus_window_internal(mut s, target)
+                        }
+                    },
+                    None => {},
+                }
+            }
+        },
+        ToggleFloat(id: take id) => {
+            if !locked {
+                tree.toggle_float_window(mut s, id)
+            }
+        },
+        SetFloatRect(id: take id, x: x, y: y, w: w, h: h) => {
+            if !locked {
+                if let Some(widx) = wm.find_win_idx(s.windows, id) {
+                    let work = wm.work_area(s.width, s.height)
+                    let cw = wm.clamp_u64(w, wm.MIN_FLOAT_W, order.max(wm.MIN_FLOAT_W, work.w))
+                    let ch = wm.clamp_u64(h, wm.MIN_FLOAT_H, order.max(wm.MIN_FLOAT_H, work.h))
+                    let safe_y = order.max(y, wm.TOP_BAR_H)
+                    let safe_x = order.min(x, s.width)
+                    s.windows[widx].float_geom = wm.FloatGeom(
+                        x: safe_x,
+                        y: safe_y,
+                        w: cw,
+                        h: ch,
+                        ref_w: order.max(work.w, 1u64),
+                        ref_h: order.max(work.h, 1u64),
+                    )
+                }
+            }
+        },
+        ToggleFullscreen(id: take id) => {
+            if !locked {
+                tree.toggle_fullscreen_window(mut s, id)
+            }
+        },
+        WsSwitch(ws: ws) => {
+            if !locked && ws < wm.WS_COUNT {
+                s.active_ws = ws
+            }
+        },
+        WsMoveWin(ws: ws, id: take id) => {
+            if !locked && ws < wm.WS_COUNT {
+                let target_id = tree.resolve_target_id(s, id)
+                // Keep figments pinned to Studio (ws 0)
+                if string.byte_len(target_id) > 0u64 && target_id != "figments" && target_id != "trusted_chrome" {
+                    if let Some(widx) = wm.find_win_idx(s.windows, target_id) {
+                        let old_ws = s.windows[widx].ws
+                        let pl = s.windows[widx].placement
+                        if old_ws != ws {
+                            match pl {
+                                Scratchpad => {
+                                    let _ = wm.remove_str(mut s.scratchpad_order, target_id)
+                                    let sp_m = match s.scratchpad_visible {
+                                        Some(sp) => sp == target_id,
+                                        None => false,
+                                    }
+                                    if sp_m {
+                                        s.scratchpad_visible = None
+                                    }
+                                    s.windows[widx].ws = ws
+                                    s.windows[widx].placement = Floating
+                                    list.push(mut s.workspaces[ws].floating_order, string.from(target_id))
+                                },
+                                Floating => {
+                                    tree.detach_win_from_ws(mut s, target_id, old_ws)
+                                    s.windows[widx].ws = ws
+                                    list.push(mut s.workspaces[ws].floating_order, string.from(target_id))
+                                },
+                                Tiled => {
+                                    tree.detach_win_from_ws(mut s, target_id, old_ws)
+                                    s.windows[widx].ws = ws
+                                    tree.insert_win_tiled_in_ws(mut s, target_id, ws, 1u64, 999u64)
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        ScratchpadSend(id: take id) => {
+            if !locked {
+                let target_id = tree.resolve_target_id(s, id)
+                if string.byte_len(target_id) > 0u64 && target_id != "figments" && target_id != "trusted_chrome" {
+                    if let Some(widx) = wm.find_win_idx(s.windows, target_id) {
+                        let old_ws = s.windows[widx].ws
+                        tree.detach_win_from_ws(mut s, target_id, old_ws)
+                        s.windows[widx].placement = Scratchpad
+                        let _ = wm.remove_str(mut s.scratchpad_order, target_id)
+                        list.push(mut s.scratchpad_order, string.from(target_id))
+                        let sp_m = match s.scratchpad_visible {
+                            Some(sp) => sp == target_id,
+                            None => false,
+                        }
+                        if sp_m {
+                            s.scratchpad_visible = None
+                        }
+                    }
+                }
+            }
+        },
+        ScratchpadToggle => {
+            if !locked {
+                let cur_sp = match s.scratchpad_visible {
+                    Some(sp) => string.from(sp),
+                    None => string.new(),
+                }
+                if string.byte_len(cur_sp) > 0u64 {
+                    // Hide and rotate to back of scratchpad queue
+                    s.scratchpad_visible = None
+                    if wm.remove_str(mut s.scratchpad_order, cur_sp) {
+                        list.push(mut s.scratchpad_order, string.from(cur_sp))
+                    }
+                } else if list.len(s.scratchpad_order) > 0u64 {
+                    let top = string.from(s.scratchpad_order[0u64])
+                    s.scratchpad_visible = Some(string.from(top))
+                    wm.push_focus_mru(mut s.focus_stack, top)
+                }
+            }
+        },
+        SetColRatio(col: col, pct: pct) => {
+            if !locked {
+                tree.adjust_col_ratio(mut s, col, pct)
+            }
+        },
+        LayoutPreset(preset: preset) => {
+            if !locked {
+                tree.apply_layout_preset(mut s, preset)
+            }
+        },
+    }
+
+    recompute_security(mut s)
+    take s
+}

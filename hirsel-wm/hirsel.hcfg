@@ -4,6 +4,10 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("wm.hirsel", "wm"),
+        ("step.hirsel", "step"),
+        ("tree.hirsel", "tree"),
+        ("layout.hirsel", "layout"),
+        ("parse.hirsel", "parse"),
         ("main.hirsel", "main"),
     ],
     dependencies: [

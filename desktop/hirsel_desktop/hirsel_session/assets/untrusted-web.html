@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Isolated Web Context #2</title>
+<link rel="stylesheet" href="/assets/fonts/fonts.css" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    padding: 18px;
+    background: #17130e;
+    color: #efe7db;
+    font-family: "Host Grotesk", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: #332410;
+    border: 1px solid rgba(235, 179, 83, 0.35);
+    color: #f4c26a;
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1;
+    margin-bottom: 12px;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #ebb353; }
+  .card {
+    background: #201a14;
+    border: 1px solid rgba(239, 231, 219, 0.1);
+    border-radius: 12px;
+    padding: 14px;
+  }
+  .orig {
+    font-family: "Fragment Mono", ui-monospace, monospace;
+    font-size: 11px;
+    color: #b9b3ab;
+    margin-bottom: 10px;
+  }
+  p { font-size: 12.5px; color: #cbc3b8; margin-bottom: 12px; }
+  code { font-family: "Fragment Mono", ui-monospace, monospace; font-size: 11px; }
+  button {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    background: #3d2a08;
+    color: #f4c26a;
+    border: 1px solid rgba(235, 179, 83, 0.45);
+    border-radius: 8px;
+    padding: 0 12px;
+    font-family: "Host Grotesk", ui-sans-serif, sans-serif;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+  }
+  button:hover { background: #4d360d; }
+  pre {
+    margin-top: 10px;
+    padding: 10px;
+    background: #120f0c;
+    border: 1px solid rgba(239, 231, 219, 0.08);
+    border-radius: 8px;
+    font-family: "Fragment Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    color: #b9b3ab;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+</style>
+</head>
+<body>
+  <div class="pill"><span class="dot"></span>Isolated Chromium Context #2 · :7712</div>
+  <div class="card">
+    <div class="orig" id="orig"></div>
+    <p>Separate <code>fuchsia.web.Context</code> with zero <code>/_hirsel/*</code> routes and an unforgeable compositor-owned Origin Bar above this viewport.</p>
+    <button onclick="trySteal()">Test Focus Isolation</button>
+    <pre id="out">Waiting…</pre>
+  </div>
+  <script>
+    document.getElementById('orig').textContent = location.origin + location.pathname;
+    document.getElementById('out').textContent = 'UA: ' + navigator.userAgent;
+    async function trySteal() {
+      const r = await fetch('/_untrusted/spoof-focus', { method: 'POST', body: 'web_untrusted' });
+      const st = await r.json();
+      document.getElementById('out').textContent =
+        'Sent CLIENT_FOCUS web_untrusted\n' +
+        'hirsel-wm authoritative focus: ' + st.focused + '\n' +
+        'capture_allowed: ' + st.capture_allowed;
+    }
+  </script>
+</body>
+</html>
