@@ -20,6 +20,7 @@ pub enum UiHitKind {
     Input { field: String, action: String },
     Toggle { action: String, next_checked: bool },
     Slider { action: String, min: u64, max: u64 },
+    ToggleFloat,
     MoveToFigments,
     CloseInstance,
 }
@@ -499,11 +500,12 @@ impl<'a> RenderCtx<'a> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("browser")
                     .to_string();
-                let surface_id = node
+                let raw_surface_id = node
                     .get("id")
                     .and_then(|v| v.as_str())
-                    .unwrap_or(&self.inst.id)
-                    .to_string();
+                    .unwrap_or(&self.inst.id);
+                // Scope surface ID strictly to owning window ID so untrusted units cannot collide
+                let surface_id = format!("{}::{}", self.inst.id, raw_surface_id);
                 let url = node
                     .get("url")
                     .and_then(|v| v.as_str())
@@ -721,13 +723,26 @@ pub fn paint_instance_pane(
 
     // ── Pane Title Bar (26px) ──
     let hdr_h = 26usize.min(h);
+    let can_dock_canvas = !inst
+        .ui_tree
+        .as_ref()
+        .map(crate::instances::ui_tree_contains_surface)
+        .unwrap_or(false)
+        && inst.unit != "browser";
     c.fill_rect(1, hdr_h.saturating_sub(1), w.saturating_sub(2), 1, pal.line);
     c.fill_circle(14.0, (hdr_h / 2) as f32, 3.8, if focused { pal.cobalt } else { pal.sap });
-    let header_title = format!("{}  ·  {}", inst.id, inst.unit);
+    let mode_tag = if inst.wm_floating { "float" } else { "tile" };
+    let header_title = format!("{}  ·  {}  [{}]", inst.id, inst.unit, mode_tag);
     let close_w = 24usize;
-    let move_w = 82usize;
+    let float_w = 48usize;
+    let move_w = if can_dock_canvas { 78usize } else { 0usize };
     let close_x = w.saturating_sub(close_w + 6);
-    let move_x = close_x.saturating_sub(move_w + 6);
+    let float_x = close_x.saturating_sub(float_w + 5);
+    let move_x = if can_dock_canvas {
+        float_x.saturating_sub(move_w + 5)
+    } else {
+        float_x
+    };
     c.draw_text_cy(
         &FONT_MONO,
         24,
@@ -738,12 +753,25 @@ pub fn paint_instance_pane(
         pal.ink,
     );
 
-    // Move to Figments button
-    if move_x > 90 && hdr_h >= 22 {
+    // Move to Figments button (only for host-rendered ui@1 units, never isolated browser surfaces!)
+    if can_dock_canvas && move_x > 80 && hdr_h >= 22 {
         let by = (hdr_h - 20) / 2;
         c.fill_rounded_rect(move_x, by, move_w, 20, 6.0, pal.raised);
         c.stroke_rounded_rect(move_x, by, move_w, 20, 6.0, 1.0, pal.line_strong);
         c.draw_text_center(&FONT_MONO, move_x, by, move_w, 20, "-> Canvas", pal.ink2);
+    }
+
+    // Float / Tile toggle button
+    if float_x > 60 && hdr_h >= 22 {
+        let by = (hdr_h - 20) / 2;
+        let (fbg, fbd, ffg, flbl) = if inst.wm_floating {
+            (pal.cobalt_tint, pal.cobalt, pal.cobalt, "Tile")
+        } else {
+            (pal.raised, pal.line_strong, pal.ink2, "Float")
+        };
+        c.fill_rounded_rect(float_x, by, float_w, 20, 6.0, fbg);
+        c.stroke_rounded_rect(float_x, by, float_w, 20, 6.0, 1.0, fbd);
+        c.draw_text_center(&FONT_MONO, float_x, by, float_w, 20, flbl, ffg);
     }
 
     // Close button
@@ -764,7 +792,7 @@ pub fn paint_instance_pane(
         surfaces: Vec::new(),
     };
 
-    if move_x > 90 && hdr_h >= 22 {
+    if can_dock_canvas && move_x > 80 && hdr_h >= 22 {
         rctx.hitboxes.push(UiHitBox {
             x: pane_rect.x + move_x as i32,
             y: pane_rect.y + ((hdr_h - 20) / 2) as i32,
@@ -772,6 +800,16 @@ pub fn paint_instance_pane(
             h: 20,
             instance_id: inst.id.clone(),
             kind: UiHitKind::MoveToFigments,
+        });
+    }
+    if float_x > 60 && hdr_h >= 22 {
+        rctx.hitboxes.push(UiHitBox {
+            x: pane_rect.x + float_x as i32,
+            y: pane_rect.y + ((hdr_h - 20) / 2) as i32,
+            w: float_w as i32,
+            h: 20,
+            instance_id: inst.id.clone(),
+            kind: UiHitKind::ToggleFloat,
         });
     }
     if close_x > 40 && hdr_h >= 22 {

@@ -9,37 +9,17 @@
 //   - Live App Internals emission (`emit_banner`, `emit_alert`, `emit_card_view`)
 
 pub type OsCtx {
-    input: Stdin,
-    out: Stdout,
     raw: String,
+    out: String,
 }
 
-fn read_all_stdin(i: Stdin) -> String waits {
-    let mut buf: Bytes = list.new()
-    loop {
-        if list.len(buf) == list.capacity(buf) {
-            let want: u64 = if list.capacity(buf) == 0u64 {
-                4096u64
-            } else {
-                list.capacity(buf)
-            }
-            list.reserve(mut buf, want)
-        }
-        match stdin.read(i, mut buf, Never) {
-            Ok(0u64) => break,
-            Ok(_) => {},
-            Error(_) => break,
-        }
-    }
-    match string.from_utf8(take buf) {
-        Ok(take s) => take s,
-        Error(_) => string.new(),
-    }
+pub fn open(raw: String) -> OsCtx {
+    OsCtx(raw: string.from(raw), out: string.new())
 }
 
-pub fn open(input: Stdin, out: Stdout) -> OsCtx waits {
-    let raw = read_all_stdin(input)
-    OsCtx(input: input, out: out, raw: take raw)
+pub fn finish(take ctx: OsCtx) -> String {
+    let OsCtx(raw: _, out: take out) = take ctx
+    take out
 }
 
 fn byte_at(s: String, idx: u64) -> u8 {
@@ -64,18 +44,7 @@ fn starts_with_at(s: String, pos: u64, pat: String) -> bool {
 }
 
 fn slice_copy(s: String, lo: u64, hi: u64) -> String {
-    let mut out = string.new()
-    let mut i = lo
-    while i < hi {
-        let mut b: Bytes = list.with_capacity(1u64)
-        list.push(mut b, byte_at(s, i))
-        match string.from_utf8(take b) {
-            Ok(take ch) => string.push(mut out, ch),
-            Error(_) => {},
-        }
-        i += 1u64
-    }
-    take out
+    string.from(string.slice(s, lo, hi))
 }
 
 fn find_substr(hay: String, needle: String, start: u64) -> Option[u64] {
@@ -94,26 +63,9 @@ fn find_substr(hay: String, needle: String, start: u64) -> Option[u64] {
     None
 }
 
-fn parse_u64_digits(s: String) -> u64 {
-    let len = string.byte_len(s)
-    let mut acc = 0u64
-    let mut i = 0u64
-    while i < len {
-        let b = byte_at(s, i)
-        if b >= 48u8 && b <= 57u8 {
-            acc = acc * 10u64 + int.widen(b - 48u8)
-        } else {
-            break
-        }
-        i += 1u64
-    }
-    acc
-}
-
 /// Read a typed header field (`key=value\n`) from the live OS snapshot preamble.
 pub fn field(ctx: OsCtx, key: String) -> String {
-    let mut prefix = string.from(key)
-    string.push(mut prefix, "=")
+    let prefix = "\(key)="
     let len = string.byte_len(ctx.raw)
     let mut line_start = 0u64
     while line_start < len {
@@ -135,7 +87,11 @@ pub fn field(ctx: OsCtx, key: String) -> String {
 }
 
 pub fn field_u64(ctx: OsCtx, key: String) -> u64 {
-    parse_u64_digits(field(ctx, key))
+    let parsed: Result[u64, ParseError] = int.parse(field(ctx, key))
+    match parsed {
+        Ok(n) => n,
+        Error(_) => 0u64,
+    }
 }
 
 pub fn field_bool(ctx: OsCtx, key: String) -> bool {
@@ -157,32 +113,32 @@ pub fn contains(hay: String, needle: String) -> bool {
     }
 }
 
-/// Escape quotes, backslashes, and newlines for JSON string values.
+/// Escape quotes, backslashes, and control characters for JSON string values (UTF-8 safe).
 pub fn json_escape(s: String) -> String {
-    let len = string.byte_len(s)
-    let mut out = string.with_capacity(len + 8u64)
-    let mut i = 0u64
-    while i < len {
-        let b = byte_at(s, i)
-        if b == 34u8 {
-            string.push(mut out, "\\\"")
-        } else if b == 92u8 {
-            string.push(mut out, "\\\\")
-        } else if b == 10u8 {
-            string.push(mut out, "\\n")
-        } else if b == 13u8 {
-            string.push(mut out, "\\r")
-        } else if b == 9u8 {
-            string.push(mut out, "\\t")
-        } else {
-            let mut one: Bytes = list.with_capacity(1u64)
-            list.push(mut one, b)
-            match string.from_utf8(take one) {
-                Ok(take ch) => string.push(mut out, ch),
-                Error(_) => {},
-            }
+    let mut out = string.with_capacity(string.byte_len(s) + 8u64)
+    let mut at = 0u64
+    loop {
+        match string.next_scalar(s, at) {
+            Some((c, next)) => {
+                if c == '"' {
+                    string.push(mut out, "\\\"")
+                } else if c == '\\' {
+                    string.push(mut out, "\\\\")
+                } else if c == '\n' {
+                    string.push(mut out, "\\n")
+                } else if c == '\r' {
+                    string.push(mut out, "\\r")
+                } else if c == '\t' {
+                    string.push(mut out, "\\t")
+                } else if char.to_u32(c) < 0x20u32 {
+                    string.push(mut out, "\\u\(char.to_u32(c):04x)")
+                } else {
+                    string.push_char(mut out, c)
+                }
+                at = next
+            },
+            None => break,
         }
-        i += 1u64
     }
     take out
 }
@@ -217,177 +173,107 @@ pub fn args(ctx: OsCtx) -> String { field(ctx, "args") }
 pub fn argc(ctx: OsCtx) -> u64 { field_u64(ctx, "argc") }
 
 pub fn arg(ctx: OsCtx, idx: u64) -> String {
-    let mut key = string.from("arg")
-    string.push_u64(mut key, idx)
-    field(ctx, take key)
+    field(ctx, "arg\(idx)")
 }
 
 pub fn arg_u64(ctx: OsCtx, idx: u64) -> u64 {
-    let mut key = string.from("arg")
-    string.push_u64(mut key, idx)
-    field_u64(ctx, take key)
+    field_u64(ctx, "arg\(idx)")
 }
 
 // ── Output, Live App Views, and Transactional OS Control Ops ──────────────────
 
-fn emit_raw(mut ctx: OsCtx, line: String) waits {
-    let mut payload = string.from(line)
-    string.push(mut payload, "\n")
-    let _ = stdout.write(ctx.out, payload)
+pub fn emit_raw(mut ctx: OsCtx, line: String) {
+    string.push(mut ctx.out, line)
+    string.push(mut ctx.out, "\n")
 }
 
-pub fn print(mut ctx: OsCtx, msg: String) waits {
-    let mut line = string.from("@HIRSEL_LOG ")
-    string.push(mut line, msg)
-    emit_raw(mut ctx, take line)
+pub fn print(mut ctx: OsCtx, msg: String) {
+    emit_raw(mut ctx, "@HIRSEL_LOG \(msg)")
 }
 
-pub fn print_u64(mut ctx: OsCtx, label: String, n: u64) waits {
-    let mut line = string.from("@HIRSEL_LOG ")
-    string.push(mut line, label)
-    string.push(mut line, ": ")
-    string.push_u64(mut line, n)
-    emit_raw(mut ctx, take line)
+pub fn print_u64(mut ctx: OsCtx, label: String, n: u64) {
+    emit_raw(mut ctx, "@HIRSEL_LOG \(label): \(n)")
 }
 
 // Emit structured JSON output from a runnable Unit so `hirsel-sh` can format it as a table
 // and pipe it into `| where`, `| sort`, `| select`, `| first`, `| count`, `| ai "..."`!
-pub fn emit_json(mut ctx: OsCtx, raw_json: String) waits {
-    let mut line = string.from("@HIRSEL_JSON ")
-    string.push(mut line, raw_json)
-    emit_raw(mut ctx, take line)
+pub fn emit_json(mut ctx: OsCtx, raw_json: String) {
+    emit_raw(mut ctx, "@HIRSEL_JSON \(raw_json)")
 }
 
-fn emit_op_str(mut ctx: OsCtx, op: String, key: String, val: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"")
-    string.push(mut line, json_escape(op))
-    string.push(mut line, "\",\"")
-    string.push(mut line, json_escape(key))
-    string.push(mut line, "\":\"")
-    string.push(mut line, json_escape(val))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+fn emit_op_str(mut ctx: OsCtx, op: String, key: String, val: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"\(json_escape(op))\",\"\(json_escape(key))\":\"\(json_escape(val))\"}")
 }
 
-fn emit_op_u64(mut ctx: OsCtx, op: String, key: String, val: u64) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"")
-    string.push(mut line, json_escape(op))
-    string.push(mut line, "\",\"")
-    string.push(mut line, json_escape(key))
-    string.push(mut line, "\":")
-    string.push_u64(mut line, val)
-    string.push(mut line, "}")
-    emit_raw(mut ctx, take line)
+fn emit_op_u64(mut ctx: OsCtx, op: String, key: String, val: u64) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"\(json_escape(op))\",\"\(json_escape(key))\":\(val)}")
 }
 
 // Live-editable App UI hooks (Activity Manager & Figments Applets)
-pub fn emit_banner(mut ctx: OsCtx, text: String) waits {
+pub fn emit_banner(mut ctx: OsCtx, text: String) {
     emit_op_str(mut ctx, "emit_banner", "text", text)
 }
 
-pub fn emit_alert(mut ctx: OsCtx, level: String, target: String, message: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"emit_alert\",\"level\":\"")
-    string.push(mut line, json_escape(level))
-    string.push(mut line, "\",\"target\":\"")
-    string.push(mut line, json_escape(target))
-    string.push(mut line, "\",\"message\":\"")
-    string.push(mut line, json_escape(message))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn emit_alert(mut ctx: OsCtx, level: String, target: String, message: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"emit_alert\",\"level\":\"\(json_escape(level))\",\"target\":\"\(json_escape(target))\",\"message\":\"\(json_escape(message))\"}")
 }
 
-pub fn emit_card_view(mut ctx: OsCtx, title: String, body: String, tone: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"emit_card_view\",\"title\":\"")
-    string.push(mut line, json_escape(title))
-    string.push(mut line, "\",\"body\":\"")
-    string.push(mut line, json_escape(body))
-    string.push(mut line, "\",\"tone\":\"")
-    string.push(mut line, json_escape(tone))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn emit_card_view(mut ctx: OsCtx, title: String, body: String, tone: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"emit_card_view\",\"title\":\"\(json_escape(title))\",\"body\":\"\(json_escape(body))\",\"tone\":\"\(json_escape(tone))\"}")
 }
 
 // Window Manager & UI controls
-pub fn wm_open(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "wm_open", "app", app) }
-pub fn wm_close(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "wm_close", "app", app) }
-pub fn wm_toggle(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "wm_toggle", "app", app) }
-pub fn wm_focus(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "wm_focus", "app", app) }
-pub fn click(mut ctx: OsCtx, label: String) waits { emit_op_str(mut ctx, "click", "label", label) }
+pub fn wm_open(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "wm_open", "app", app) }
+pub fn wm_close(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "wm_close", "app", app) }
+pub fn wm_toggle(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "wm_toggle", "app", app) }
+pub fn wm_focus(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "wm_focus", "app", app) }
+pub fn click(mut ctx: OsCtx, label: String) { emit_op_str(mut ctx, "click", "label", label) }
 
 // Activity Manager controls
-pub fn activity_sort(mut ctx: OsCtx, by: String) waits { emit_op_str(mut ctx, "activity_sort", "by", by) }
-pub fn activity_restart(mut ctx: OsCtx, place: String) waits { emit_op_str(mut ctx, "activity_restart", "place", place) }
+pub fn activity_sort(mut ctx: OsCtx, by: String) { emit_op_str(mut ctx, "activity_sort", "by", by) }
+pub fn activity_restart(mut ctx: OsCtx, place: String) { emit_op_str(mut ctx, "activity_restart", "place", place) }
 
 // System Shell controls
-pub fn shell_run(mut ctx: OsCtx, cmd: String) waits { emit_op_str(mut ctx, "shell_run", "cmd", cmd) }
-pub fn shell_undef(mut ctx: OsCtx, name: String) waits { emit_op_str(mut ctx, "shell_undef", "name", name) }
-pub fn shell_clear(mut ctx: OsCtx) waits { emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"shell_clear\"}") }
+pub fn shell_run(mut ctx: OsCtx, cmd: String) { emit_op_str(mut ctx, "shell_run", "cmd", cmd) }
+pub fn shell_undef(mut ctx: OsCtx, name: String) { emit_op_str(mut ctx, "shell_undef", "name", name) }
+pub fn shell_clear(mut ctx: OsCtx) { emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"shell_clear\"}") }
 
-pub fn shell_def(mut ctx: OsCtx, name: String, body: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"shell_def\",\"name\":\"")
-    string.push(mut line, json_escape(name))
-    string.push(mut line, "\",\"body\":\"")
-    string.push(mut line, json_escape(body))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn shell_def(mut ctx: OsCtx, name: String, body: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"shell_def\",\"name\":\"\(json_escape(name))\",\"body\":\"\(json_escape(body))\"}")
 }
 
 // Figments Spatial Board controls
-pub fn add_card(mut ctx: OsCtx, title: String, body: String, tone: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"add_card\",\"title\":\"")
-    string.push(mut line, json_escape(title))
-    string.push(mut line, "\",\"body\":\"")
-    string.push(mut line, json_escape(body))
-    string.push(mut line, "\",\"tone\":\"")
-    string.push(mut line, json_escape(tone))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn add_card(mut ctx: OsCtx, title: String, body: String, tone: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"add_card\",\"title\":\"\(json_escape(title))\",\"body\":\"\(json_escape(body))\",\"tone\":\"\(json_escape(tone))\"}")
 }
 
-pub fn delete_card(mut ctx: OsCtx, id: String) waits { emit_op_str(mut ctx, "delete_card", "id", id) }
-pub fn set_zoom(mut ctx: OsCtx, pct: u64) waits { emit_op_u64(mut ctx, "set_zoom", "pct", pct) }
+pub fn delete_card(mut ctx: OsCtx, id: String) { emit_op_str(mut ctx, "delete_card", "id", id) }
+pub fn set_zoom(mut ctx: OsCtx, pct: u64) { emit_op_u64(mut ctx, "set_zoom", "pct", pct) }
 
 // Settings & Web controls
-pub fn set_scale(mut ctx: OsCtx, pct: u64) waits { emit_op_u64(mut ctx, "set_scale", "pct", pct) }
-pub fn set_theme(mut ctx: OsCtx, room_name: String) waits { emit_op_str(mut ctx, "set_theme", "theme", room_name) }
-pub fn web_navigate(mut ctx: OsCtx, url: String) waits { emit_op_str(mut ctx, "web_navigate", "url", url) }
-pub fn web_html(mut ctx: OsCtx, html: String) waits { emit_op_str(mut ctx, "web_html", "html", html) }
+pub fn set_scale(mut ctx: OsCtx, pct: u64) { emit_op_u64(mut ctx, "set_scale", "pct", pct) }
+pub fn set_theme(mut ctx: OsCtx, room_name: String) { emit_op_str(mut ctx, "set_theme", "theme", room_name) }
+pub fn web_navigate(mut ctx: OsCtx, url: String) { emit_op_str(mut ctx, "web_navigate", "url", url) }
+pub fn web_html(mut ctx: OsCtx, html: String) { emit_op_str(mut ctx, "web_html", "html", html) }
 
 // Live App Internals controls (read/update/rollback running Hirsel apps!)
-pub fn app_update(mut ctx: OsCtx, app: String, source: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"app_update\",\"app\":\"")
-    string.push(mut line, json_escape(app))
-    string.push(mut line, "\",\"source\":\"")
-    string.push(mut line, json_escape(source))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn app_update(mut ctx: OsCtx, app: String, source: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"app_update\",\"app\":\"\(json_escape(app))\",\"source\":\"\(json_escape(source))\"}")
 }
 
-pub fn app_rollback(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "app_rollback", "app", app) }
-pub fn app_run(mut ctx: OsCtx, app: String) waits { emit_op_str(mut ctx, "app_run", "app", app) }
+pub fn app_rollback(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "app_rollback", "app", app) }
+pub fn app_run(mut ctx: OsCtx, app: String) { emit_op_str(mut ctx, "app_run", "app", app) }
 
 // Native OS ACP Layer & Tiered Token Broker controls (`hirsel_acp.cm`)
 pub fn ai_providers(ctx: OsCtx) -> String { field(ctx, "acp_providers") }
 
-pub fn ai_complete(mut ctx: OsCtx, tier: String, prompt: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"ai_complete\",\"tier\":\"")
-    string.push(mut line, json_escape(tier))
-    string.push(mut line, "\",\"prompt\":\"")
-    string.push(mut line, json_escape(prompt))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn ai_complete(mut ctx: OsCtx, tier: String, prompt: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"ai_complete\",\"tier\":\"\(json_escape(tier))\",\"prompt\":\"\(json_escape(prompt))\"}")
 }
 
-pub fn ai_card(mut ctx: OsCtx, tier: String, title: String, prompt: String) waits {
-    let mut line = string.from("@HIRSEL_OP {\"op\":\"ai_card\",\"tier\":\"")
-    string.push(mut line, json_escape(tier))
-    string.push(mut line, "\",\"title\":\"")
-    string.push(mut line, json_escape(title))
-    string.push(mut line, "\",\"prompt\":\"")
-    string.push(mut line, json_escape(prompt))
-    string.push(mut line, "\"}")
-    emit_raw(mut ctx, take line)
+pub fn ai_card(mut ctx: OsCtx, tier: String, title: String, prompt: String) {
+    emit_raw(mut ctx, "@HIRSEL_OP {\"op\":\"ai_card\",\"tier\":\"\(json_escape(tier))\",\"title\":\"\(json_escape(title))\",\"prompt\":\"\(json_escape(prompt))\"}")
 }
 
-pub fn acp_boot(mut ctx: OsCtx, provider: String) waits { emit_op_str(mut ctx, "acp_boot", "provider", provider) }
-pub fn acp_stop(mut ctx: OsCtx, provider: String) waits { emit_op_str(mut ctx, "acp_stop", "provider", provider) }
+pub fn acp_boot(mut ctx: OsCtx, provider: String) { emit_op_str(mut ctx, "acp_boot", "provider", provider) }
+pub fn acp_stop(mut ctx: OsCtx, provider: String) { emit_op_str(mut ctx, "acp_stop", "provider", provider) }

@@ -13,7 +13,7 @@ use crate::apps::LiveActivityView;
 use crate::script::{TOP_BAR_LEFT_ISLAND_W, top_bar_left_pills};
 use crate::shell::ShellState;
 use crate::ui_fonts::{BakedFont, FONT_MONO, FONT_TITLE, FONT_UI};
-use crate::wm_client::ScenePlan;
+use crate::places_client::{ScenePlan, TabBarJson};
 use anyhow::{Context, Result};
 use fidl::endpoints::{Proxy, create_endpoints};
 use fidl_fuchsia_images2 as fimages2;
@@ -318,6 +318,11 @@ impl CpuSurface {
             .duplicate_handle(zx::Rights::SAME_RIGHTS)
             .context("duplicate sysmem VMO")?;
 
+        // Cleanly release our Sysmem2 BufferCollection channel now that allocation
+        // succeeded and we hold the VMO; otherwise dropping `collection` on resize
+        // fails the whole BufferCollection for Scenic (`ZX_ERR_PEER_CLOSED` -> `kBadOperation`)!
+        let _ = collection.release();
+
         let image_props = fland::ImageProperties {
             size: Some(fmath::SizeU { width, height }),
             ..Default::default()
@@ -354,6 +359,12 @@ impl CpuSurface {
         };
         f(&mut canvas);
         let _ = self.vmo.write(&buf, 0);
+    }
+
+    /// Release the Flatland Image `ContentId` so Scenic reclaims the underlying Sysmem2 VMO
+    /// and Vulkan image once the next frame retires (prevents resize VMO leaks).
+    pub fn release(&self, flatland: &fland::FlatlandProxy) {
+        let _ = flatland.release_image(&self.content_id);
     }
 }
 
@@ -573,6 +584,87 @@ fn fmt_dollars(micros: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
+/// Workspace switcher island geometry in Top Bar (Workspaces 1..4).
+/// Placed immediately right of the left domain island (`10 + 434 = 444`) so existing
+/// pill hitboxes (`92..438`) remain unchanged.
+pub const WS_ISLAND_X: usize = 452;
+pub const WS_PILL_W: usize = 26;
+pub const WS_PILL_GAP: usize = 3;
+pub const WS_COUNT_UI: usize = 4;
+pub const WS_ISLAND_W: usize = 8 + WS_COUNT_UI * WS_PILL_W + (WS_COUNT_UI - 1) * WS_PILL_GAP + 8;
+
+/// Returns 1-based workspace number (`1..=4`) if `(x, y)` hits a workspace switcher pill.
+pub fn top_bar_ws_hit(x: f32, y: f32) -> Option<u64> {
+    if y < 8.0 || y >= 36.0 {
+        return None;
+    }
+    let rx = x - (WS_ISLAND_X as f32 + 6.0);
+    if rx < 0.0 {
+        return None;
+    }
+    let stride = (WS_PILL_W + WS_PILL_GAP) as f32;
+    let idx = (rx / stride).floor() as usize;
+    let within = rx - (idx as f32) * stride;
+    if idx < WS_COUNT_UI && within <= WS_PILL_W as f32 {
+        Some((idx + 1) as u64)
+    } else {
+        None
+    }
+}
+
+/// Paint a compositor-owned column tab strip (`TAB_BAR_H = 26px`) for derived/manual tabbed columns.
+pub fn paint_tab_bar(c: &mut Canvas<'_>, bar: &TabBarJson, theme: &str) {
+    let pal = palette_for(theme);
+    let w = c.width;
+    let h = c.height;
+    c.fill_rect(0, 0, w, h, pal.ground);
+    c.fill_rounded_rect(0, 0, w, h, 8.0, pal.raised);
+    c.stroke_rounded_rect(0, 0, w, h, 8.0, 1.0, pal.line_strong);
+
+    let count = bar.tabs.len();
+    if count == 0 {
+        return;
+    }
+    let pad = 4usize;
+    let gap = 4usize;
+    let avail = w.saturating_sub(pad * 2 + gap * count.saturating_sub(1));
+    let tab_w = (avail / count).max(24);
+    let mut tx = pad;
+    for (idx, tab) in bar.tabs.iter().enumerate() {
+        let tw = if idx + 1 == count {
+            w.saturating_sub(tx + pad)
+        } else {
+            tab_w
+        };
+        let (bg, border, fg) = if tab.focused {
+            (pal.cobalt_tint, pal.cobalt, pal.ink)
+        } else if tab.active {
+            (pal.paper, pal.line_strong, pal.ink)
+        } else {
+            (pal.sunk, pal.line, pal.ink3)
+        };
+        c.fill_rounded_rect(tx, 3, tw, h.saturating_sub(6), 6.0, bg);
+        c.stroke_rounded_rect(tx, 3, tw, h.saturating_sub(6), 6.0, 1.0, border);
+        let label = match tab.id.as_str() {
+            "figments" => "Figments",
+            "vm_dev" => "Shell",
+            "activity" => "Activity",
+            "web_untrusted" => "Web",
+            other => other,
+        };
+        c.draw_text_center(&FONT_MONO, tx, 3, tw, h.saturating_sub(6), label, fg);
+        tx += tw + gap;
+    }
+}
+
+/// Given local `(rx, ry)` inside a tab bar of width `w` with `count` tabs, returns clicked tab index.
+pub fn tab_bar_hit_index(rx: f32, w: u64, count: usize) -> Option<usize> {
+    if count == 0 || rx < 0.0 || rx >= w as f32 {
+        return None;
+    }
+    let idx = ((rx / (w.max(1) as f32)) * (count as f32)).floor() as usize;
+    Some(idx.min(count - 1))
+}
 /// Floating 3-island Top Bar (Waybar / Quickshell × Figments "One Sun") in real Host Grotesk + Fragment Mono.
 /// Pill hitboxes come directly from `crate::script::top_bar_left_pills()` so painting, mouse clicks,
 /// and the OS visual tree (`GET /_hirsel/tree`) share a single source of truth.
@@ -626,7 +718,36 @@ pub fn paint_top_bar(
         }
     }
 
-    // ── CENTER DYNAMIC ISLAND: Room · Focus, Powerbox Toast, or Trusted Chrome Lock ──
+    // ── WORKSPACE SWITCHER ISLAND (Workspaces 1..4) ──
+    if c.width > WS_ISLAND_X + WS_ISLAND_W + 220 {
+        c.fill_rounded_rect(WS_ISLAND_X, bar_y, WS_ISLAND_W, bar_h, rad, pal.paper);
+        c.stroke_rounded_rect(WS_ISLAND_X, bar_y, WS_ISLAND_W, bar_h, rad, 1.0, pal.line_strong);
+        for wi in 0..WS_COUNT_UI {
+            let num = (wi + 1) as u64;
+            let px = WS_ISLAND_X + 6 + wi * (WS_PILL_W + WS_PILL_GAP);
+            let is_active = plan.active_ws == num;
+            let has_wins = plan
+                .workspaces
+                .iter()
+                .find(|w| w.id == num)
+                .map(|w| w.window_count > 0)
+                .unwrap_or(num == 1);
+            let lbl = format!("{num}");
+            if is_active {
+                c.fill_rounded_rect(px, bar_y + 4, WS_PILL_W, bar_h - 8, 9.0, pal.cobalt_tint);
+                c.stroke_rounded_rect(px, bar_y + 4, WS_PILL_W, bar_h - 8, 9.0, 1.0, pal.cobalt);
+                c.draw_text_center(&FONT_MONO, px, bar_y + 4, WS_PILL_W, bar_h - 8, &lbl, pal.ink);
+            } else {
+                let fg = if has_wins { pal.ink2 } else { pal.ink3 };
+                c.draw_text_center(&FONT_MONO, px, bar_y + 4, WS_PILL_W, bar_h - 8, &lbl, fg);
+                if has_wins {
+                    c.fill_circle((px + WS_PILL_W / 2) as f32, (bar_y + bar_h - 4) as f32, 1.6, pal.sap);
+                }
+            }
+        }
+    }
+
+    // ── CENTER DYNAMIC ISLAND: Room · Focus · Workspace/Mode, Powerbox Toast, or Trusted Chrome Lock ──
     let (mid_txt, mid_bg, mid_border, mid_dot, mid_fg) = if locked {
         (
             "Trusted Chrome · Capture Locked".to_string(),
@@ -649,10 +770,26 @@ pub fn paint_top_bar(
             "vm_dev" => "Shell",
             "activity" => "Activity",
             "web_untrusted" => "Web #2",
-            _ => "Trusted",
+            "" => "Empty",
+            other => other,
+        };
+        let ws_name = plan
+            .workspaces
+            .iter()
+            .find(|w| w.id == plan.active_ws)
+            .map(|w| w.name.as_str())
+            .unwrap_or("Studio");
+        let mode_suffix = if plan.fullscreen.is_some() {
+            " · Full"
+        } else if plan.scratchpad_visible.is_some() {
+            " · Scratch"
+        } else if plan.windows.iter().any(|w| w.visible && w.focused && w.placement == "floating") {
+            " · Float"
+        } else {
+            ""
         };
         (
-            format!("{} · {}", pal.label, focus_lbl),
+            format!("{} · {} · {}{}", pal.label, ws_name, focus_lbl, mode_suffix),
             pal.paper,
             pal.line_strong,
             pal.cobalt,
@@ -662,7 +799,12 @@ pub fn paint_top_bar(
     let mid_tw = FONT_UI.measure_width(&mid_txt) as usize;
     let mid_w = (mid_tw + 38).min(380);
     let mid_x = (c.width.saturating_sub(mid_w)) / 2;
-    if mid_x > left_x + left_w + 10 {
+    let left_end = if c.width > WS_ISLAND_X + WS_ISLAND_W + 220 {
+        WS_ISLAND_X + WS_ISLAND_W
+    } else {
+        left_x + left_w
+    };
+    if mid_x > left_end + 10 {
         c.fill_rounded_rect(mid_x, bar_y, mid_w, bar_h, rad, mid_bg);
         c.stroke_rounded_rect(mid_x, bar_y, mid_w, bar_h, rad, 1.0, mid_border);
         c.fill_circle((mid_x + 14) as f32, cy_f, 3.2, mid_dot);

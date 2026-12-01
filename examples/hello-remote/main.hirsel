@@ -24,19 +24,11 @@ pub fn main(out: Stdout, clock: Clock, rng: Random) -> Result[(), Exit] waits {
         Fuchsia => "Zircon/Fuchsia",
         Linux => "Linux",
         Macos => "macOS",
+        Ios => "iOS",
+        Freestanding => "Freestanding",
     }
 
-    let mut msg = string.new()
-    string.push(mut msg, "REMOTE HIRSEL EXECUTION SUCCEEDED on ")
-    string.push(mut msg, os)
-    string.push(mut msg, "!\n")
-    string.push(mut msg, "  fib(40) = ")
-    string.push_u64(mut msg, f40)
-    string.push(mut msg, "\n  cprng   = 0x")
-    string.push(mut msg, std.hex.encode(entropy))
-    string.push(mut msg, "\n  runtime = ")
-    string.push_u64(mut msg, t1 - t0)
-    string.push(mut msg, " ns\n")
+    let msg = "REMOTE HIRSEL EXECUTION SUCCEEDED on \(os)!\n  fib(40) = \(f40)\n  cprng   = 0x\(std.hex.encode(entropy))\n  runtime = \(t1 - t0) ns\n"
 
     let _ = stdout.write(out, msg)
     Ok(())

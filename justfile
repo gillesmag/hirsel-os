@@ -2,6 +2,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 root := justfile_directory()
 fuchsia := root / "third-party/fuchsia"
+hirsel := root / "third-party/hirsel"
 out_dir := root / "out"
 
 default:
@@ -36,8 +37,21 @@ build-init:
     CARGO_TARGET_X86_64_UNKNOWN_FUCHSIA_RUSTFLAGS="-C link-arg=--target=x86_64-unknown-fuchsia -C link-arg=--sysroot=${SYSROOT} -C link-arg=-fuse-ld=lld -C link-arg=-L${SYSROOT}/lib -C link-arg=-L${BUILD_DIR}/user.basic_x64-shared -C link-arg=-L${BUILD_DIR}/user.libc_x64/link_stub -C link-arg=-L${BUILD_DIR}/x64-shared/link_stub -C link-arg=-L{{fuchsia}}/prebuilt/third_party/clang/linux-x64/lib/x86_64-unknown-fuchsia -C link-arg=-Wl,--no-as-needed -C link-arg=-lfdio -C link-arg=-Wl,--as-needed -C panic=abort" \
       "$CARGO_BIN" build --manifest-path "{{root}}/Cargo.toml" -p hirsel-init --target x86_64-unknown-fuchsia --release
 
+# Build the Fuchsia-capable Hirsel compiler + host runtime in third-party/hirsel
+build-hirsel-compiler hirsel_dir=hirsel:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{hirsel_dir}}"
+    export LLVM_SYS_231_PREFIX="$PWD/tools/buck2/toolchains/llvm-files"
+    export HIRSEL_CONFIG_PROJECTIONS
+    HIRSEL_CONFIG_PROJECTIONS=$(python3 -B tools/buck2/bootstrap_config_exporter.py --projections)
+    python3 -B tools/buck2/bootstrap_llvm.py
+    cargo build --locked -p hirsel-cli --bin hirsel
+    cargo build --locked --release -p hirsel-core-rt --lib --features standalone
+    ls -lh target/debug/hirsel target/release/libhirsel_core_rt.a
+
 # Cross-compile libhirsel_core_rt.a for x86_64-unknown-fuchsia
-build-rt hirsel_dir="/workspace/hirsel":
+build-rt hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     BUILD_DIR="{{fuchsia}}/$(cat "{{fuchsia}}/.fx-build-dir")"
@@ -46,6 +60,7 @@ build-rt hirsel_dir="/workspace/hirsel":
     CARGO_BIN="{{fuchsia}}/prebuilt/third_party/rust/linux-x64/bin/cargo"
     CLANG="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/clang"
     AR="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-ar"
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
     RUSTC="$RUSTC" \
     CC_x86_64_unknown_fuchsia="$CLANG" \
     AR_x86_64_unknown_fuchsia="$AR" \
@@ -56,7 +71,7 @@ build-rt hirsel_dir="/workspace/hirsel":
         -p hirsel-core-rt --target x86_64-unknown-fuchsia --release
 
 # Cross-compile examples/hello-fuchsia to a stripped native x86_64-unknown-fuchsia ELF
-build-hello hirsel_dir="/workspace/hirsel":
+build-hello hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
@@ -1017,7 +1032,7 @@ test:
     cargo test --workspace
 
 # Run pure-Hirsel std.model.explore formal security verification for hirsel-wm, hirsel-board, hirsel-agent
-test-wm hirsel_dir="/workspace/hirsel":
+test-wm hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     for pkg in hirsel-wm hirsel-board hirsel-agent; do
@@ -1028,28 +1043,35 @@ test-wm hirsel_dir="/workspace/hirsel":
           --runtime "{{hirsel_dir}}/target/release/libhirsel_core_rt.a"
     done
 
-# Cross-compile pure-Hirsel hirsel-wm to native x86_64-unknown-fuchsia ELF and stage into hirsel_session
-build-wm hirsel_dir="/workspace/hirsel":
+# Cross-compile unified pure-Hirsel core Places (hirsel-places: wm+board+agent) and std.assets HTTP Place (hirsel-assets)
+build-wm hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
     mkdir -p "{{out_dir}}" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64"
-    for pkg in hirsel-wm hirsel-board hirsel-agent; do
-      PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
-        "{{hirsel_dir}}/target/debug/hirsel" build "{{root}}/$pkg" \
-          --libraries "{{hirsel_dir}}/core" --source-core --source-std \
-          --release --backend llvm --target x86_64-unknown-fuchsia \
-          --cc "{{root}}/scripts/fuchsia-clang" \
-          --runtime "{{root}}/target/hirsel-rt-fuchsia/x86_64-unknown-fuchsia/release/libhirsel_core_rt.a" \
-          --grant Stdin --grant Stdout --limit 67108864 \
-          -o "{{out_dir}}/$pkg"
-      "$STRIP" --strip-all "{{out_dir}}/$pkg"
-      cp "{{out_dir}}/$pkg" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64/$pkg"
-      ls -lh "{{out_dir}}/$pkg"
-    done
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
+      "{{hirsel_dir}}/target/debug/hirsel" build "{{root}}/hirsel-places" \
+        --libraries "{{hirsel_dir}}/core" --source-core --source-std \
+        --release --backend llvm --target x86_64-unknown-fuchsia \
+        --cc "{{root}}/scripts/fuchsia-clang" \
+        --runtime "{{root}}/target/hirsel-rt-fuchsia/x86_64-unknown-fuchsia/release/libhirsel_core_rt.a" \
+        -o "{{out_dir}}/hirsel-places"
+    "$STRIP" --strip-all "{{out_dir}}/hirsel-places"
+    cp "{{out_dir}}/hirsel-places" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64/hirsel-places"
+    ls -lh "{{out_dir}}/hirsel-places"
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
+      "{{hirsel_dir}}/target/debug/hirsel" build "{{root}}/hirsel-assets" \
+        --libraries "{{hirsel_dir}}/core" --source-core --source-std \
+        --release --backend cranelift --target x86_64-unknown-fuchsia \
+        --cc "{{root}}/scripts/fuchsia-clang" \
+        --runtime "{{root}}/target/hirsel-rt-fuchsia/x86_64-unknown-fuchsia/release/libhirsel_core_rt.a" \
+        -o "{{out_dir}}/hirsel-assets"
+    "$STRIP" --strip-all "{{out_dir}}/hirsel-assets"
+    cp "{{out_dir}}/hirsel-assets" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64/hirsel-assets"
+    ls -lh "{{out_dir}}/hirsel-assets"
 
 # Cross-compile pure-Hirsel Figments js@1 sandbox (hirsel-js) to native x86_64-unknown-fuchsia ELF
-build-js hirsel_dir="/workspace/hirsel":
+build-js hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
@@ -1060,14 +1082,13 @@ build-js hirsel_dir="/workspace/hirsel":
         --release --backend llvm --target x86_64-unknown-fuchsia \
         --cc "{{root}}/scripts/fuchsia-clang" \
         --runtime "{{root}}/target/hirsel-rt-fuchsia/x86_64-unknown-fuchsia/release/libhirsel_core_rt.a" \
-        --grant Stdin --grant Stdout --limit 134217728 \
         -o "{{out_dir}}/hirsel-js"
     "$STRIP" --strip-all "{{out_dir}}/hirsel-js"
     cp "{{out_dir}}/hirsel-js" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64/hirsel-js"
     ls -lh "{{out_dir}}/hirsel-js"
 
 # Cross-compile libhirsel_core_rt.a for aarch64-unknown-fuchsia (Apple Silicon / ARM64)
-build-rt-arm64 hirsel_dir="/workspace/hirsel":
+build-rt-arm64 hirsel_dir=hirsel:
     #!/usr/bin/env bash
     set -euo pipefail
     BUILD_DIR="{{fuchsia}}/out/hirsel-desktop.arm64"
@@ -1076,6 +1097,7 @@ build-rt-arm64 hirsel_dir="/workspace/hirsel":
     CARGO_BIN="{{fuchsia}}/prebuilt/third_party/rust/linux-x64/bin/cargo"
     CLANG="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/clang"
     AR="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-ar"
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
     RUSTC="$RUSTC" \
     CC_aarch64_unknown_fuchsia="$CLANG" \
     AR_aarch64_unknown_fuchsia="$AR" \
@@ -1085,20 +1107,19 @@ build-rt-arm64 hirsel_dir="/workspace/hirsel":
       "$CARGO_BIN" build --manifest-path "{{hirsel_dir}}/Cargo.toml" \
         -p hirsel-core-rt --target aarch64-unknown-fuchsia --release
 
-# Cross-compile pure-Hirsel Places (wm, board, agent, js) to native aarch64-unknown-fuchsia ELFs
-build-places-arm64 hirsel_dir="/workspace/hirsel": build-rt-arm64
+# Cross-compile pure-Hirsel Places (hirsel-places, hirsel-assets, hirsel-js) to native aarch64-unknown-fuchsia ELFs
+build-places-arm64 hirsel_dir=hirsel: (build-rt-arm64 hirsel_dir)
     #!/usr/bin/env bash
     set -euo pipefail
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
     mkdir -p "{{out_dir}}/arm64" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64"
-    for pkg in hirsel-wm hirsel-board hirsel-agent; do
+    for pkg in hirsel-places hirsel-assets; do
       PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
         "{{hirsel_dir}}/target/debug/hirsel" build "{{root}}/$pkg" \
           --libraries "{{hirsel_dir}}/core" --source-core --source-std \
-          --release --backend llvm --target aarch64-unknown-fuchsia \
+          --release --backend cranelift --target aarch64-unknown-fuchsia \
           --cc "{{root}}/scripts/fuchsia-clang-arm64" \
           --runtime "{{root}}/target/hirsel-rt-fuchsia/aarch64-unknown-fuchsia/release/libhirsel_core_rt.a" \
-          --grant Stdin --grant Stdout --limit 67108864 \
           -o "{{out_dir}}/arm64/$pkg"
       "$STRIP" --strip-all "{{out_dir}}/arm64/$pkg"
       cp "{{out_dir}}/arm64/$pkg" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64/$pkg"
@@ -1110,7 +1131,6 @@ build-places-arm64 hirsel_dir="/workspace/hirsel": build-rt-arm64
         --release --backend llvm --target aarch64-unknown-fuchsia \
         --cc "{{root}}/scripts/fuchsia-clang-arm64" \
         --runtime "{{root}}/target/hirsel-rt-fuchsia/aarch64-unknown-fuchsia/release/libhirsel_core_rt.a" \
-        --grant Stdin --grant Stdout --limit 134217728 \
         -o "{{out_dir}}/arm64/hirsel-js"
     "$STRIP" --strip-all "{{out_dir}}/arm64/hirsel-js"
     cp "{{out_dir}}/arm64/hirsel-js" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64/hirsel-js"
@@ -1128,6 +1148,7 @@ build-eval-arm64:
     AR="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-ar"
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
     mkdir -p "{{out_dir}}/arm64" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/arm64"
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
     RUSTC="$RUSTC" \
     CC_aarch64_unknown_fuchsia="$CLANG" \
     AR_aarch64_unknown_fuchsia="$AR" \
@@ -1151,6 +1172,7 @@ build-eval-x64:
     AR="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-ar"
     STRIP="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin/llvm-strip"
     mkdir -p "{{out_dir}}" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/prebuilt/x64"
+    PATH="{{fuchsia}}/prebuilt/third_party/clang/linux-x64/bin:$PATH" \
     RUSTC="$RUSTC" \
     CC_x86_64_unknown_fuchsia="$CLANG" \
     AR_x86_64_unknown_fuchsia="$AR" \

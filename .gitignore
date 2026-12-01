@@ -16,3 +16,5 @@ hirsel.lock
 .DS_Store
 *.swp
 .direnv/
+__pycache__/
+*.pyc

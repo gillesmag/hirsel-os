@@ -4,7 +4,7 @@ use std::path::Path;
 
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let core_dir = Path::new(&manifest_dir).join("../../../hirsel/core/core");
+    let core_dir = Path::new(&manifest_dir).join("../../third-party/hirsel/core/core");
     let os_file = Path::new(&manifest_dir).join("../../hirsel-os-lib/os.hirsel");
     let ui_file = Path::new(&manifest_dir).join("../../hirsel-os-lib/ui.hirsel");
 

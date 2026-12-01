@@ -1,0 +1,100 @@
+// Pure-Hirsel Static Asset HTTP/1.1 Server Place (`hirsel-assets`).
+//
+// Capabilities (strictly enforced by Hirsel + Zircon Job):
+//   - ReadOnlyDir("/pkg/data/figments"): zero write access, confined to Figments static assets
+//   - Net(Listen(127.0.0.1:7713)): loopback-only TCP listener (zero outbound connect/DNS!)
+//   - Clock, Tasks, Stdout, Stderr: zero Exec, zero Env, zero Secret, zero writable Dir.
+//
+// Serves `/assets/*` (figments-canvas.js, hirsel-ui.js, themes.css, fonts/*) using
+// Hirsel's `std.assets` + `std.http` (SHA-256 ETags, 304 Not Modified, Accept-Encoding,
+// byte ranges 206/416, HEAD, path-traversal rejection).
+
+fn asset_handler(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    manifest: std.assets.Manifest,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.assets.respond(req, manifest)?))
+}
+
+fn health_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _manifest: std.assets.Manifest,
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut r = std.http.response(200u16, b"{\"ok\":true,\"engine\":\"hirsel-std-assets\"}", false)?
+    std.http.content_type(mut r, ApplicationJson)?
+    Ok(Reply(take r))
+}
+
+pub fn main(
+    web: Dir,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut mount: List[String] = list.with_capacity(1u64)
+    list.push(mut mount, "assets")
+    let manifest = match std.assets.from_dir(web, take mount) {
+        Ok(take m) => take m,
+        Error(_) => {
+            let _ = stdout.write(out, "{\"ready\":false,\"error\":\"assets.from_dir failed\"}\n")
+            return Error(Exit(status: 1u8))
+        },
+    }
+
+    let (take listener, _bound) = match host.listen(n, net.localhost(7713u16), 32u16) {
+        Ok(pair) => take pair,
+        Error(e) => {
+            let reason = match e {
+                Denied => "Denied",
+                Refused => "Refused",
+                Unreachable => "Unreachable",
+                InUse => "InUse",
+                Reset => "Reset",
+                TimedOut => "TimedOut",
+                Aborted => "Aborted",
+                Other(code) => "Other(\(code))",
+                Tls(_) => "Tls",
+                BoundNotListening(code) => "BoundNotListening(\(code))",
+                Oversize(max: m) => "Oversize(\(m))",
+                Exhausted => "Exhausted",
+                NeedsHirselLauncher => "NeedsHirselLauncher",
+            }
+            let _ = stdout.write(out, "{\"ready\":false,\"error\":\"listen 127.0.0.1:7713 failed: \(reason)\"}\n")
+            return Error(Exit(status: 2u8))
+        },
+    }
+
+    let mut listeners: List[Listener] = list.with_capacity(1u64)
+    list.push(mut listeners, take listener)
+
+    let mut routes: std.router.Builder[std.assets.Manifest] = std.router.builder()
+    let _ = std.router.add(mut routes, "GET", "/assets/{path...}", std.router.raw(asset_handler))
+    let _ = std.router.add(mut routes, "HEAD", "/assets/{path...}", std.router.raw(asset_handler))
+    let _ = std.router.add(mut routes, "GET", "/_health", std.router.raw(health_handler))
+    let built = match std.router.build(take routes) {
+        Ok(take r) => take r,
+        Error(_) => {
+            let _ = stdout.write(out, "{\"ready\":false,\"error\":\"router.build failed\"}\n")
+            return Error(Exit(status: 3u8))
+        },
+    }
+
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 64u64
+    cfg.http_max = 64u64
+    cfg.conns_max = 64u64
+    cfg.ip_sockets_max = 64u64
+
+    let _ = stdout.write(out, "{\"ready\":true,\"engine\":\"hirsel-std-assets\",\"addr\":\"127.0.0.1:7713\",\"mount\":\"/assets\"}\n")
+
+    match std.http.serve(take listeners, c, tasks, err, take cfg, take built, take manifest) {
+        Ok(()) => Ok(()),
+        Error(_) => Error(Exit(status: 4u8)),
+    }
+}

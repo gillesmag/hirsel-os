@@ -14,9 +14,8 @@
 
 use crate::activity::ActivitySnapshot;
 use crate::apps::AppRegistry;
-use crate::board_client::BoardSnapshot;
+use crate::places_client::{BoardSnapshot, RectJson, ScenePlan};
 use crate::shell::ShellState;
-use crate::wm_client::{RectJson, ScenePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -390,7 +389,13 @@ pub fn build_os_tree(inp: &TreeInputs<'_>) -> Value {
             "ui_scale_pct": inp.ui_scale_pct,
             "room": plan.room,
             "theme": inp.active_theme,
+            "active_ws": plan.active_ws,
+            "fullscreen": plan.fullscreen,
+            "scratchpad_count": plan.scratchpad_count,
         },
+        "workspaces": plan.workspaces,
+        "tab_bars": plan.tab_bars,
+        "wm_windows": plan.windows,
         "security": {
             "focused": plan.focused,
             "sas": plan.sas,

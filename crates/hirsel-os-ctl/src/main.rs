@@ -200,7 +200,7 @@ fn compile_hirsel_package(pkg_dir: &Path) -> Result<Vec<u8>, String> {
         .unwrap_or_else(|_| PathBuf::from("/workspace/hirsel-os"));
     let hirsel_dir = env::var("HIRSEL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/workspace/hirsel"));
+        .unwrap_or_else(|_| root.join("third-party/hirsel"));
 
     let hirsel_bin = hirsel_dir.join("target/debug/hirsel");
     let cc = root.join("scripts/fuchsia-clang");

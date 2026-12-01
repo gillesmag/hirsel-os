@@ -1,0 +1,195 @@
+// Unified Pure-Hirsel Core Places Host (`hirsel-places`).
+//
+// Hosts the 3 formally-verified (`std.model.explore`) zero-ambient pure-Hirsel state
+// machines — `hirsel-wm`, `hirsel-board`, and `hirsel-agent` — inside ONE policy-locked
+// Zircon Job (Stdin + Stdout only, zero network, zero filesystem, zero Exec).
+//
+// Wire protocol (line-delimited):
+//   Startup banner (1 line):
+//     {"ready":true,"engine":"hirsel-places","places":["hirsel-wm","hirsel-board","hirsel-agent"],"wm":<ScenePlan>,"board":<BoardSnapshot>,"agent":<AgentState>}
+//   Requests:
+//     WM\t<wm_v1_cmd>     -> space-delimited v1/v2 command -> emits ScenePlan JSON line (with optional `error`)
+//     WM2\t<wm_v2_cmd>    -> tab-delimited strict command -> emits ScenePlan JSON line (with optional `error`)
+//     BOARD\t<board_cmd>  -> emits BoardSnapshot JSON line
+//     AGENT\t<agent_cmd>  -> emits AgentState JSON line (AGENT\tRESET resets planner state)
+
+fn parse_u64_or(s: String, fallback: u64) -> u64 {
+    match int.parse_uint(s, 10u32) {
+        Ok(n) => n,
+        Error(_) => fallback,
+    }
+}
+
+fn split_sep(line: String, sep: String, skip_empty: bool) -> List[String] {
+    let mut parts: List[String] = list.new()
+    let mut at = 0u64
+    loop {
+        match std.string.next_split(line, at, sep) {
+            Some((part, next)) => {
+                if !skip_empty || string.byte_len(part) > 0u64 {
+                    list.push(mut parts, string.from(part))
+                }
+                at = next
+            },
+            None => break,
+        }
+    }
+    take parts
+}
+
+fn handle_board(take s: hirsel_board.board.BoardState, raw: String) -> hirsel_board.board.BoardState {
+    let trimmed = string.from(string.trim_ascii(raw))
+    if string.byte_len(trimmed) == 0u64 || trimmed == "STATE" {
+        return take s
+    }
+    let parts = split_sep(take trimmed, "\t", false)
+    if list.len(parts) == 0u64 {
+        return take s
+    }
+    let op = string.from(parts[0u64])
+    if op == "RESET" {
+        return hirsel_board.board.apply(take s, ResetBoard)
+    }
+    if op == "PUT" && list.len(parts) >= 10u64 {
+        let id = string.from(parts[1u64])
+        let kind = string.from(parts[2u64])
+        let tone = string.from(parts[3u64])
+        let x = parse_u64_or(string.from(parts[4u64]), 24u64)
+        let y = parse_u64_or(string.from(parts[5u64]), 300u64)
+        let w = parse_u64_or(string.from(parts[6u64]), 248u64)
+        let h = parse_u64_or(string.from(parts[7u64]), 98u64)
+        let title = string.from(parts[8u64])
+        let body = string.from(parts[9u64])
+        return hirsel_board.board.apply(take s, PutCard(id: take id, kind: take kind, title: take title, body: take body, tone: take tone, x: x, y: y, w: w, h: h))
+    }
+    if op == "MOVE" && list.len(parts) >= 4u64 {
+        let id = string.from(parts[1u64])
+        let x = parse_u64_or(string.from(parts[2u64]), 0u64)
+        let y = parse_u64_or(string.from(parts[3u64]), 0u64)
+        return hirsel_board.board.apply(take s, MoveCard(id: take id, x: x, y: y))
+    }
+    if op == "DEL" && list.len(parts) >= 2u64 {
+        let id = string.from(parts[1u64])
+        return hirsel_board.board.apply(take s, DeleteCard(id: take id))
+    }
+    if op == "EDGE" && list.len(parts) >= 4u64 {
+        let f = string.from(parts[1u64])
+        let t = string.from(parts[2u64])
+        let lbl = string.from(parts[3u64])
+        return hirsel_board.board.apply(take s, LinkCards(from_id: take f, to_id: take t, label: take lbl))
+    }
+    if op == "CAM" && list.len(parts) >= 4u64 {
+        let cx = parse_u64_or(string.from(parts[1u64]), 0u64)
+        let cy = parse_u64_or(string.from(parts[2u64]), 0u64)
+        let z = parse_u64_or(string.from(parts[3u64]), 100u64)
+        return hirsel_board.board.apply(take s, SetCamera(cx: cx, cy: cy, zoom_pct: z))
+    }
+    take s
+}
+
+fn handle_agent(take s: hirsel_agent.planner.AgentState, raw: String) -> hirsel_agent.planner.AgentState {
+    let trimmed = string.from(string.trim_ascii(raw))
+    if string.byte_len(trimmed) == 0u64 || trimmed == "STATE" {
+        return take s
+    }
+    if trimmed == "RESET" {
+        return hirsel_agent.planner.initial()
+    }
+    if trimmed == "CARD_OK" {
+        return hirsel_agent.planner.step(take s, CardPublished)
+    }
+    match string.split_once(trimmed, "\t") {
+        Some((op, arg)) => {
+            let op_s = string.from(op)
+            let arg_s = string.from(arg)
+            if op_s == "GOAL" {
+                return hirsel_agent.planner.step(take s, StartGoal(goal: take arg_s))
+            }
+            if op_s == "JS_OK" {
+                return hirsel_agent.planner.step(take s, JsCompleted(output: take arg_s))
+            }
+            if op_s == "VM_OK" {
+                return hirsel_agent.planner.step(take s, VmCompleted(output: take arg_s))
+            }
+            if op_s == "CEREMONY_OK" {
+                return hirsel_agent.planner.step(take s, CeremonyFinished(approved: arg_s == "1"))
+            }
+            take s
+        },
+        None => take s,
+    }
+}
+
+pub fn main(input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let mut wm_state = hirsel_wm.wm.initial(1280u64, 800u64)
+    let mut board_state = hirsel_board.board.initial()
+    let mut agent_state = hirsel_agent.planner.initial()
+
+    let wm_j = string.from(string.trim_ascii(hirsel_wm.wm.render_scene_json(wm_state)))
+    let board_j = string.from(string.trim_ascii(hirsel_board.board.render_json(board_state)))
+    let agent_j = string.from(string.trim_ascii(hirsel_agent.planner.render_action_json(agent_state)))
+    let _ = stdout.write(
+        out,
+        "{\"ready\":true,\"engine\":\"hirsel-places\",\"places\":[\"hirsel-wm\",\"hirsel-board\",\"hirsel-agent\"],\"wm\":\(wm_j),\"board\":\(board_j),\"agent\":\(agent_j)}\n"
+    )
+
+    let mut reader = std.io.lines(Stdin(input), 32768u64)
+    let mut buf = string.new()
+    loop {
+        string.clear(mut buf)
+        match std.io.read_line(mut reader, mut buf) {
+            Ok(true) => {
+                let line = string.from(string.trim_ascii(buf))
+                match string.split_once(line, "\t") {
+                    Some((target, payload)) => {
+                        let t = string.from(target)
+                        let p = string.from(payload)
+                        if t == "WM" {
+                            match hirsel_wm.wm.parse_wm_command(take p) {
+                                Ok(take ev) => {
+                                    let next_wm = hirsel_wm.wm.step(take wm_state, take ev)
+                                    wm_state = take next_wm
+                                },
+                                Error(take err) => {
+                                    let next_wm = hirsel_wm.wm.step(take wm_state, RecordError(msg: take err))
+                                    wm_state = take next_wm
+                                },
+                            }
+                            let _ = stdout.write(out, hirsel_wm.wm.render_scene_json(wm_state))
+                        } else if t == "WM2" {
+                            match hirsel_wm.wm.parse_wm2_command(take p) {
+                                Ok(take ev) => {
+                                    let next_wm = hirsel_wm.wm.step(take wm_state, take ev)
+                                    wm_state = take next_wm
+                                },
+                                Error(take err) => {
+                                    let next_wm = hirsel_wm.wm.step(take wm_state, RecordError(msg: take err))
+                                    wm_state = take next_wm
+                                },
+                            }
+                            let _ = stdout.write(out, hirsel_wm.wm.render_scene_json(wm_state))
+                        } else if t == "BOARD" {
+                            let next_board = handle_board(take board_state, take p)
+                            board_state = take next_board
+                            let _ = stdout.write(out, hirsel_board.board.render_json(board_state))
+                        } else if t == "AGENT" {
+                            let next_agent = handle_agent(take agent_state, take p)
+                            agent_state = take next_agent
+                            let _ = stdout.write(out, hirsel_agent.planner.render_action_json(agent_state))
+                        } else {
+                            let _ = stdout.write(out, "{\"error\":\"unknown_place\"}\n")
+                        }
+                    },
+                    None => {
+                        if string.byte_len(line) > 0u64 {
+                            let _ = stdout.write(out, "{\"error\":\"missing_tab\"}\n")
+                        }
+                    },
+                }
+            },
+            Ok(false) => break,
+            Error(_) => break,
+        }
+    }
+    Ok(())
+}

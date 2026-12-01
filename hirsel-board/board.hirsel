@@ -406,92 +406,26 @@ pub fn invariants_hold(s: BoardState) -> bool {
     true
 }
 
-fn push_escaped(mut out: String, raw: String) {
-    let raw_bytes = string.as_bytes(raw)
-    let n = list.len(raw_bytes)
-    let mut i: u64 = 0u64
-    while i < n {
-        let b = raw_bytes[i]
-        if b == 34u8 {
-            string.push(mut out, "\\\"")
-        } else if b == 92u8 {
-            string.push(mut out, "\\\\")
-        } else if b == 10u8 {
-            string.push(mut out, "\\n")
-        } else if b == 13u8 {
-            string.push(mut out, "")
-        } else {
-            let mut one: List[u8] = list.new()
-            list.push(mut one, b)
-            match string.from_utf8(take one) {
-                Ok(take ch) => string.push(mut out, ch),
-                Error(_) => {},
-            }
-        }
-        i = i + 1u64
-    }
+fn json_quote(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
 }
 
 pub fn render_json(s: BoardState) -> String {
-    let mut out = string.new()
-    string.push(mut out, "{\"rev\":")
-    string.push_u64(mut out, s.rev)
-    string.push(mut out, ",\"camera\":{\"cx\":")
-    string.push_u64(mut out, s.camera.cx)
-    string.push(mut out, ",\"cy\":")
-    string.push_u64(mut out, s.camera.cy)
-    string.push(mut out, ",\"zoom_pct\":")
-    string.push_u64(mut out, s.camera.zoom_pct)
-    string.push(mut out, "},\"cards\":[")
-
-    let cn = list.len(s.cards)
-    let mut i: u64 = 0u64
-    while i < cn {
-        if i > 0u64 {
-            string.push(mut out, ",")
-        }
-        let c = s.cards[i]
-        string.push(mut out, "{\"id\":\"")
-        push_escaped(mut out, string.from(c.id))
-        string.push(mut out, "\",\"kind\":\"")
-        push_escaped(mut out, string.from(c.kind))
-        string.push(mut out, "\",\"title\":\"")
-        push_escaped(mut out, string.from(c.title))
-        string.push(mut out, "\",\"body\":\"")
-        push_escaped(mut out, string.from(c.body))
-        string.push(mut out, "\",\"tone\":\"")
-        push_escaped(mut out, string.from(c.tone))
-        string.push(mut out, "\",\"x\":")
-        string.push_u64(mut out, c.x)
-        string.push(mut out, ",\"y\":")
-        string.push_u64(mut out, c.y)
-        string.push(mut out, ",\"w\":")
-        string.push_u64(mut out, c.w)
-        string.push(mut out, ",\"h\":")
-        string.push_u64(mut out, c.h)
-        string.push(mut out, ",\"rev\":")
-        string.push_u64(mut out, c.rev)
-        string.push(mut out, "}")
-        i = i + 1u64
+    let mut card_jsons: List[String] = list.new()
+    for c in s.cards {
+        list.push(
+            mut card_jsons,
+            "{\"id\":\(json_quote(c.id)),\"kind\":\(json_quote(c.kind)),\"title\":\(json_quote(c.title)),\"body\":\(json_quote(c.body)),\"tone\":\(json_quote(c.tone)),\"x\":\(c.x),\"y\":\(c.y),\"w\":\(c.w),\"h\":\(c.h),\"rev\":\(c.rev)}",
+        )
     }
-
-    string.push(mut out, "],\"edges\":[")
-    let en = list.len(s.edges)
-    let mut j: u64 = 0u64
-    while j < en {
-        if j > 0u64 {
-            string.push(mut out, ",")
-        }
-        let e = s.edges[j]
-        string.push(mut out, "{\"from\":\"")
-        push_escaped(mut out, string.from(e.from_id))
-        string.push(mut out, "\",\"to\":\"")
-        push_escaped(mut out, string.from(e.to_id))
-        string.push(mut out, "\",\"label\":\"")
-        push_escaped(mut out, string.from(e.label))
-        string.push(mut out, "\"}")
-        j = j + 1u64
+    let mut edge_jsons: List[String] = list.new()
+    for e in s.edges {
+        list.push(
+            mut edge_jsons,
+            "{\"from\":\(json_quote(e.from_id)),\"to\":\(json_quote(e.to_id)),\"label\":\(json_quote(e.label))}",
+        )
     }
-    string.push(mut out, "]}\n")
-    take out
+    "{\"rev\":\(s.rev),\"camera\":{\"cx\":\(s.camera.cx),\"cy\":\(s.camera.cy),\"zoom_pct\":\(s.camera.zoom_pct)},\"cards\":[\(std.string.join(card_jsons, ","))],\"edges\":[\(std.string.join(edge_jsons, ","))]}\n"
 }

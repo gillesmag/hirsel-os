@@ -77,12 +77,12 @@ pub enum ShellBuiltin {
     Units,
     Unit { sub: String, name: String, rest: String },
     Which { name: String },
-    Spawn { unit: String, args: String, target: String },
+    Spawn { unit: String, args: String, target: String, floating: bool, workspace: Option<u64> },
     Instances,
     Send { id: String, event: String, value: String },
     MoveInstance { id: String, target: String },
     CloseInstance { id: String },
-    Wm,
+    Wm { args: Vec<String> },
     Devices { mode: String },
     Power { action: &'static str },
     Ssh { sub: String, rest: String },
@@ -628,12 +628,24 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
         "spawn" | "open" => {
             let unit = toks.get(1).cloned().unwrap_or_default();
             let mut target = "flatland".to_string();
+            let mut floating = false;
+            let mut workspace: Option<u64> = None;
             let mut arg_parts: Vec<String> = Vec::new();
             let mut i = 2usize;
             while i < toks.len() {
                 if toks[i] == "--in" || toks[i] == "--renderer" || toks[i] == "-t" {
                     if let Some(t) = toks.get(i + 1) {
                         target = t.clone();
+                        i += 2;
+                        continue;
+                    }
+                } else if toks[i] == "--float" || toks[i] == "--floating" {
+                    floating = true;
+                    i += 1;
+                    continue;
+                } else if toks[i] == "--ws" || toks[i] == "--workspace" {
+                    if let Some(w) = toks.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                        workspace = Some(w);
                         i += 2;
                         continue;
                     }
@@ -645,6 +657,8 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
                 unit,
                 args: arg_parts.join(" "),
                 target,
+                floating,
+                workspace,
             }
         }
         "instances" | "inst" | "panes" => ShellBuiltin::Instances,
@@ -662,7 +676,9 @@ pub fn parse_line(raw: &str, defs: &BTreeMap<String, String>) -> ParsedShellLine
         "close" => ShellBuiltin::CloseInstance {
             id: toks.get(1).cloned().unwrap_or_default(),
         },
-        "wm" => ShellBuiltin::Wm,
+        "wm" => ShellBuiltin::Wm {
+            args: if toks.len() > 1 { toks[1..].to_vec() } else { Vec::new() },
+        },
         "devices" | "devtree" | "hw" => ShellBuiltin::Devices {
             mode: toks.get(1).cloned().unwrap_or_else(|| "all".to_string()),
         },

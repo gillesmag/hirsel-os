@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "local/hirsel_assets",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    build: Some(Build(root_limit: Some(33554432))),
+    program: Some(Program(
+        grants: Some([
+            ReadOnlyDir("/pkg/data/figments"),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 7713, last_port: 7713)),
+            Clock,
+            Tasks,
+            Stdout,
+            Stderr,
+        ]),
+    )),
+    tests: None,
+)

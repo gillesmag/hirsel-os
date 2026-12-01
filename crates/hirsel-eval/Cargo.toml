@@ -7,13 +7,22 @@ license = "MIT"
 [workspace]
 
 [dependencies]
-hirsel-core-ids = { path = "../../../hirsel/crates/hirsel-core-ids" }
-hirsel-core-syntax = { path = "../../../hirsel/crates/hirsel-core-syntax" }
-hirsel-core-resolve = { path = "../../../hirsel/crates/hirsel-core-resolve" }
-hirsel-core-front = { path = "../../../hirsel/crates/hirsel-core-front" }
-hirsel-core-ir = { path = "../../../hirsel/crates/hirsel-core-ir" }
-hirsel-core-layout = { path = "../../../hirsel/crates/hirsel-core-layout" }
-hirsel-core-materialize = { path = "../../../hirsel/crates/hirsel-core-materialize" }
-hirsel-core-eval = { path = "../../../hirsel/crates/hirsel-core-eval" }
+hirsel-code = { path = "../../third-party/hirsel/crates/hirsel-code" }
+hirsel-compiler-id = { path = "../../third-party/hirsel/crates/hirsel-compiler-id" }
+hirsel-core-eval = { path = "../../third-party/hirsel/crates/hirsel-core-eval" }
+hirsel-core-front = { path = "../../third-party/hirsel/crates/hirsel-core-front" }
+hirsel-core-ids = { path = "../../third-party/hirsel/crates/hirsel-core-ids" }
+hirsel-core-ir = { path = "../../third-party/hirsel/crates/hirsel-core-ir" }
+hirsel-core-layout = { path = "../../third-party/hirsel/crates/hirsel-core-layout" }
+hirsel-core-materialize = { path = "../../third-party/hirsel/crates/hirsel-core-materialize" }
+hirsel-core-resolve = { path = "../../third-party/hirsel/crates/hirsel-core-resolve" }
+hirsel-core-rt = { path = "../../third-party/hirsel/crates/hirsel-core-rt" }
+hirsel-core-syntax = { path = "../../third-party/hirsel/crates/hirsel-core-syntax" }
+hirsel-cranelift = { path = "../../third-party/hirsel/crates/hirsel-cranelift" }
+hirsel-mod = { path = "../../third-party/hirsel/crates/hirsel-mod" }
+hirsel-native-link = { path = "../../third-party/hirsel/crates/hirsel-native-link" }
+hirsel-pack = { path = "../../third-party/hirsel/crates/hirsel-pack" }
+hirsel-rt-kernel = { path = "../../third-party/hirsel/crates/hirsel-rt-kernel" }
+object = { version = "=0.40.0", default-features = false, features = ["elf", "read_core", "std", "write"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

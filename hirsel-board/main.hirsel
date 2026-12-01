@@ -9,22 +9,14 @@ fn parse_u64_or(s: String, fallback: u64) -> u64 {
 
 fn split_tabs(line: String) -> List[String] {
     let mut parts: List[String] = list.new()
-    let mut cur = string.from(line)
+    let mut at = 0u64
     loop {
-        let mut next_cur: Option[String] = None
-        match string.split_once(cur, "\t") {
-            Some((head, tail)) => {
-                list.push(mut parts, string.from(head))
-                next_cur = Some(string.from(tail))
+        match std.string.next_split(line, at, "\t") {
+            Some((part, next)) => {
+                list.push(mut parts, string.from(part))
+                at = next
             },
-            None => {},
-        }
-        match take next_cur {
-            Some(take t) => { cur = take t },
-            None => {
-                list.push(mut parts, take cur)
-                break
-            },
+            None => break,
         }
     }
     take parts

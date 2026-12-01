@@ -3,19 +3,20 @@
 // Pure-Hirsel Figments `js@1` Sandbox (`hirsel-js`) + Real `egress-gw` + Fxfs `/data` Persistence.
 //
 // Policy & layout geometry live strictly inside the zero-ambient pure-Hirsel
-// child process `/pkg/bin/hirsel-wm` (wm_client.rs).
+// unified core Places host `/pkg/bin/hirsel-places` (places_client.rs), and
+// static assets are served by pure-Hirsel `/pkg/bin/hirsel-assets` (`std.http` + `std.assets`).
 
 mod acp_bridge;
 mod activity;
-mod agent_client;
 mod apps;
-mod board_client;
+mod assets_client;
 mod eval_client;
 mod flatland_ui;
 mod hw;
 mod instances;
 mod js_client;
 mod painter;
+mod places_client;
 mod repl;
 mod script;
 mod shell;
@@ -24,17 +25,17 @@ mod ui_fonts;
 mod vm_client;
 mod vt100;
 mod web_content;
-mod wm_client;
+mod wm_input;
 
 use activity::{ActivityMonitor, ActivitySnapshot, ProcessHandleRef};
-use agent_client::AgentClient;
 use anyhow::{Context, Result};
 use apps::{ActivityAlert, AppRegistry};
-use board_client::{BoardClient, BoardSnapshot};
+use assets_client::AssetsClient;
 use eval_client::EvalClient;
+use places_client::{BoardSnapshot, PlacesClient, RectJson, ScenePlan};
 use repl::HirselReplState;
 use shell::{ShellBuiltin, ShellExecResponse, ShellState};
-use fidl::endpoints::{Proxy, create_proxy};
+use fidl::endpoints::create_proxy;
 use fidl_fuchsia_hardware_power_statecontrol as fpower;
 use fidl_fuchsia_input as finput;
 use fidl_fuchsia_io as fio;
@@ -60,7 +61,6 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use vm_client::{VmClient, VmEvent, VmExecResult};
-use wm_client::{RectJson, ScenePlan, WmClient};
 
 const TOP_BAR_H: u32 = 44;
 const WEB_BAR_H: u32 = 28;
@@ -281,6 +281,19 @@ enum ShellMsg {
         x: f32,
         y: f32,
     },
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseUp {
+        x: f32,
+        y: f32,
+    },
+    MouseExit,
+    BrowserViewRef {
+        surface_id: String,
+        view_ref: fviews::ViewRef,
+    },
     DevKeyChar(char),
     DevKeyBackspace,
     DevKeyEnter,
@@ -442,8 +455,14 @@ struct BrowserSurfaceFrame {
     nav: fweb::NavigationControllerProxy,
     viewport_transform: fland::TransformId,
     viewport_content: fland::ContentId,
+    view_ref: Option<fviews::ViewRef>,
     current_url: String,
     attached: bool,
+}
+
+struct TabBarSurface {
+    transform: fland::TransformId,
+    surface: Option<painter::CpuSurface>,
 }
 
 struct HirselShell {
@@ -453,6 +472,26 @@ struct HirselShell {
     root_view_ref: fviews::ViewRef,
     _root_transform: fland::TransformId,
     ui_root_transform: fland::TransformId,
+    // Permanent ordered Flatland Z-order layer buckets (atomic ReplaceChildren, <=64 per bucket)
+    _layer_bg: fland::TransformId,
+    layer_tiled: fland::TransformId,
+    layer_floating: fland::TransformId,
+    layer_fullscreen: fland::TransformId,
+    layer_tab_bars: fland::TransformId,
+    layer_chrome: fland::TransformId,
+    layer_popup: fland::TransformId,
+    layer_drag_preview: fland::TransformId,
+    layer_dim: fland::TransformId,
+    layer_ceremony: fland::TransformId,
+    layer_input_shield: fland::TransformId,
+    drag_preview_transform: fland::TransformId,
+    drag_preview_content: fland::ContentId,
+    input_shield_transform: fland::TransformId,
+    tab_bar_surfaces: HashMap<u64, TabBarSurface>,
+    pointer_op: wm_input::PointerOp,
+    input_locked_flag: Arc<AtomicBool>,
+    ceremony_presented_at: Option<std::time::Instant>,
+    wm_custom_active: bool,
     phys_w: u32,
     phys_h: u32,
 
@@ -500,7 +539,6 @@ struct HirselShell {
     browser_surfaces: HashMap<String, BrowserSurfaceFrame>,
     ui_hitboxes: Vec<flatland_ui::UiHitBox>,
     focused_instance: Option<String>,
-    fullscreen_window: Option<String>,
     last_title_click: Option<(String, std::time::Instant, f32, f32)>,
     wm_last_layout: Option<instances::WmLayoutPlan>,
     wm_last_good_source: String,
@@ -529,10 +567,9 @@ struct HirselShell {
     figments_web: Option<WebViewport>,
     untrusted_web: Option<WebViewport>,
 
-    // Pure-Hirsel Places: WM + Figments Spatial Board + Autonomous Agent + js@1 Sandbox
-    wm: WmClient,
-    board: BoardClient,
-    agent: Option<AgentClient>,
+    // Unified Pure-Hirsel Core Places (WM + Spatial Board + Autonomous Agent) + Static Assets Place
+    places: PlacesClient,
+    assets_client: Option<AssetsClient>,
     egress: fegress::GatewayProxy,
     acp_bus: facp::BusProxy,
     acp_broker: facp::TokenBrokerProxy,
@@ -674,23 +711,35 @@ impl HirselShell {
         ssh_state: Arc<Mutex<sshd::SshServerState>>,
         web_apps: Arc<Mutex<HashMap<String, String>>>,
     ) -> Result<Self> {
-        // 1. Spawn pure-Hirsel hirsel-wm + hirsel-board + hirsel-agent first (all zero-ambient Zircon Jobs!)
-        let mut wm = WmClient::spawn().await.context("spawn pure-Hirsel hirsel-wm")?;
-        let board = BoardClient::spawn().await.context("spawn pure-Hirsel hirsel-board")?;
+        // 1. Spawn unified zero-ambient pure-Hirsel core Places (hirsel-wm + hirsel-board + hirsel-agent)
+        //    and pure-Hirsel std.http + std.assets static asset server (hirsel-assets)!
+        let mut places = PlacesClient::spawn()
+            .await
+            .context("spawn pure-Hirsel hirsel-places")?;
         if let Ok(mut g) = diag.lock() {
-            g.push(format!("hirsel-board (pure-Hirsel) spawned OK ({} cards)", board.latest.cards.len()));
+            g.push(format!(
+                "hirsel-places (wm+board+agent, pure-Hirsel) spawned OK ({} cards)",
+                places.board_latest.cards.len()
+            ));
         }
-        let agent = match AgentClient::spawn().await {
-            Ok(a) => {
-                if let Ok(mut g) = diag.lock() {
-                    g.push("hirsel-agent (pure-Hirsel) spawned OK".to_string());
+        let assets_client = if std::path::Path::new("/pkg/bin/hirsel-assets").exists() {
+            match AssetsClient::spawn().await {
+                Ok(ac) => {
+                    if let Ok(mut g) = diag.lock() {
+                        g.push(format!("hirsel-assets (std.http+std.assets) spawned OK: {}", ac.banner));
+                    }
+                    Some(ac)
                 }
-                Some(a)
+                Err(e) => {
+                    warn!("hirsel-assets unavailable: {e:#}");
+                    if let Ok(mut g) = diag.lock() {
+                        g.push(format!("hirsel-assets unavailable: {e:#}"));
+                    }
+                    None
+                }
             }
-            Err(e) => {
-                warn!("hirsel-agent unavailable: {e:#}");
-                None
-            }
+        } else {
+            None
         };
 
         // Restore persisted Fxfs /data/hirsel_state.json (room + 6-room theme + audit log) if present
@@ -700,7 +749,7 @@ impl HirselShell {
             if let Ok(persisted) = serde_json::from_str::<PersistedState>(&raw) {
                 info!("Restored persisted state from {STATE_PATH}: room={} theme={}", persisted.room, persisted.theme);
                 if persisted.room == "daylight" {
-                    let _ = wm.send("TOGGLE_ROOM").await;
+                    let _ = places.send_wm("TOGGLE_ROOM").await;
                 }
                 active_theme = if !persisted.theme.is_empty() {
                     persisted.theme
@@ -757,7 +806,7 @@ impl HirselShell {
         // Handle VmEvent::EgressReq concurrently in this task so Linux virtio-net -> FIDL egress_gw
         // NEVER deadlocks while DevExec is awaiting a guest command!
         let (vm_ev_tx, mut vm_ev_rx) = unbounded::<VmEvent>();
-        let agent_conn_flag = Arc::new(AtomicBool::new(wm.latest.agent_conn));
+        let agent_conn_flag = Arc::new(AtomicBool::new(places.wm_latest.agent_conn));
         let vm_holder: Arc<Mutex<Option<Arc<VmClient>>>> = Arc::new(Mutex::new(None));
         let vm_client = if std::path::Path::new("/pkg/bin/hirsel-vm-host").exists() {
             match VmClient::spawn(vm_ev_tx).await {
@@ -930,7 +979,12 @@ impl HirselShell {
         .detach();
 
         // Register global KeyboardListener + MouseSource hit listener on root ViewRef
-        spawn_keyboard_listener(root_view_ref_for_kb, tx.clone());
+        let input_locked_flag = Arc::new(AtomicBool::new(!places.wm_latest.capture_allowed));
+        spawn_keyboard_listener(
+            root_view_ref_for_kb,
+            tx.clone(),
+            Arc::clone(&input_locked_flag),
+        );
         spawn_mouse_listener(mouse_source, tx.clone());
 
         let mut settings = std::fs::read_to_string(SETTINGS_PATH)
@@ -945,8 +999,54 @@ impl HirselShell {
         let logical_h = ((height as f32) / scale).round().max(360.0) as u32;
         flatland.set_scale(&ui_root_transform, &fmath::VecF { x: scale, y: scale })?;
 
-        // Sync initial scaled display dimensions into pure-Hirsel hirsel-wm
-        let _ = wm.send(&format!("RESIZE {logical_w} {logical_h}")).await?;
+        // Sync initial scaled display dimensions into pure-Hirsel hirsel-wm (via hirsel-places)
+        let _ = places.send_wm(&format!("RESIZE {logical_w} {logical_h}")).await?;
+
+        // Permanent ordered Flatland Z-order layer buckets (created once, strictly bottom-to-top):
+        //   bg < tiled < floating < fullscreen < tab_bars < chrome < popup < drag_preview
+        //      < dim < ceremony < input_shield (topmost when SAS/ceremony locked!)
+        let layer_bg = id_gen.next_transform_id();
+        let layer_tiled = id_gen.next_transform_id();
+        let layer_floating = id_gen.next_transform_id();
+        let layer_fullscreen = id_gen.next_transform_id();
+        let layer_tab_bars = id_gen.next_transform_id();
+        let layer_chrome = id_gen.next_transform_id();
+        let layer_popup = id_gen.next_transform_id();
+        let layer_drag_preview = id_gen.next_transform_id();
+        let layer_dim = id_gen.next_transform_id();
+        let layer_ceremony = id_gen.next_transform_id();
+        let layer_input_shield = id_gen.next_transform_id();
+        for tid in [
+            layer_bg,
+            layer_tiled,
+            layer_tab_bars,
+            layer_floating,
+            layer_fullscreen,
+            layer_chrome,
+            layer_popup,
+            layer_drag_preview,
+            layer_dim,
+            layer_ceremony,
+            layer_input_shield,
+        ] {
+            flatland.create_transform(&tid)?;
+            flatland.add_child(&ui_root_transform, &tid)?;
+        }
+
+        // Translucent drag-resize preview outline (zero hit regions -> non-interactive)
+        let drag_preview_transform = id_gen.next_transform_id();
+        let drag_preview_content = id_gen.next_content_id();
+        flatland.create_transform(&drag_preview_transform)?;
+        flatland.create_filled_rect(&drag_preview_content)?;
+        flatland.set_content(&drag_preview_transform, &drag_preview_content)?;
+
+        // Preallocated full-screen input shield attached strictly topmost during SAS/Ceremony lock
+        let input_shield_transform = id_gen.next_transform_id();
+        flatland.create_transform(&input_shield_transform)?;
+        flatland.set_infinite_hit_region(
+            &input_shield_transform,
+            fland::HitTestInteraction::Default,
+        )?;
 
         // Background solid rect
         let bg_transform = id_gen.next_transform_id();
@@ -954,9 +1054,9 @@ impl HirselShell {
         flatland.create_transform(&bg_transform)?;
         flatland.create_filled_rect(&bg_content)?;
         flatland.set_content(&bg_transform, &bg_content)?;
-        flatland.add_child(&ui_root_transform, &bg_transform)?;
+        flatland.add_child(&layer_bg, &bg_transform)?;
 
-        // Top 36px compositor-owned trust bar
+        // Top 44px compositor-owned trust bar with explicit hit region so clicks never fall through
         let top_bar_transform = id_gen.next_transform_id();
         let top_bar_content = id_gen.next_content_id();
         flatland.create_transform(&top_bar_transform)?;
@@ -972,6 +1072,13 @@ impl HirselShell {
         .context("allocate top bar surface")?;
         flatland.set_content(&top_bar_transform, &top_bar_surface.content_id)?;
         flatland.set_translation(&top_bar_transform, &fmath::Vec_ { x: 0, y: 0 })?;
+        flatland.set_hit_regions(
+            &top_bar_transform,
+            &[fland::HitRegion {
+                region: fmath::RectF { x: 0.0, y: 0.0, width: logical_w as f32, height: TOP_BAR_H as f32 },
+                hit_test: fland::HitTestInteraction::Default,
+            }],
+        )?;
 
         let sys_menu_transform = id_gen.next_transform_id();
         flatland.create_transform(&sys_menu_transform)?;
@@ -1052,6 +1159,25 @@ impl HirselShell {
             root_view_ref,
             _root_transform: root_transform,
             ui_root_transform,
+            _layer_bg: layer_bg,
+            layer_tiled,
+            layer_floating,
+            layer_fullscreen,
+            layer_tab_bars,
+            layer_chrome,
+            layer_popup,
+            layer_drag_preview,
+            layer_dim,
+            layer_ceremony,
+            layer_input_shield,
+            drag_preview_transform,
+            drag_preview_content,
+            input_shield_transform,
+            tab_bar_surfaces: HashMap::new(),
+            pointer_op: wm_input::PointerOp::Default,
+            input_locked_flag,
+            ceremony_presented_at: None,
+            wm_custom_active: false,
             phys_w: width,
             phys_h: height,
             _bg_transform: bg_transform,
@@ -1089,7 +1215,6 @@ impl HirselShell {
             browser_surfaces: HashMap::new(),
             ui_hitboxes: Vec::new(),
             focused_instance: None,
-            fullscreen_window: None,
             last_title_click: None,
             wm_last_layout: None,
             wm_last_good_source: instances::BUILTIN_WM_HIRSEL.to_string(),
@@ -1109,9 +1234,8 @@ impl HirselShell {
             web_provider,
             figments_web: None,
             untrusted_web: None,
-            wm,
-            board,
-            agent,
+            places,
+            assets_client,
             egress,
             acp_bus,
             acp_broker,
@@ -1161,24 +1285,54 @@ impl HirselShell {
                 .collect();
             for (uname, usrc) in saved_units {
                 let r = shell.compile_hirsel_unit(&uname, &usrc).await;
+                if r["ok"].as_bool() != Some(true) {
+                    warn!("Startup compile of unit `{uname}` failed: {r}");
+                }
                 if uname == "wm" && r["ok"].as_bool() != Some(true) {
                     warn!("Persisted /data/units/wm.hirsel failed invariant guard; restoring built-in wm");
                     let _ = shell.compile_hirsel_unit("wm", instances::BUILTIN_WM_HIRSEL).await;
                 }
             }
+            shell.wm_custom_active = shell
+                .repl
+                .units
+                .get("wm")
+                .map(|u| u.source.trim() != instances::BUILTIN_WM_HIRSEL.trim())
+                .unwrap_or(false);
             shell.shell_state.units_count = shell.repl.units.len();
 
             // Hydrate any persisted live UI instances from `/data/instances.json`
-            let persisted_ids: Vec<String> = shell
-                .instances
-                .instances
-                .iter()
-                .map(|i| i.id.clone())
-                .collect();
-            for id in persisted_ids {
-                let _ = shell.dispatch_instance_event(&id, "init", "", "").await;
+            // and register Flatland instances in pure-Hirsel `hirsel-wm`.
+            let persisted: Vec<instances::UiInstance> = shell.instances.instances.clone();
+            for inst in persisted {
+                if inst.target == instances::RenderTarget::Flatland {
+                    let placement = if inst.wm_floating { "floating" } else { "tiled" };
+                    let ws = if (1..=4).contains(&inst.workspace) { inst.workspace } else { 1 };
+                    let domain = if inst.unit == "browser" { "browser_pane" } else { "native_unit" };
+                    let _ = shell
+                        .places
+                        .send_wm2(&["WIN_ADD", &inst.id, domain, placement])
+                        .await;
+                    if ws != 1 {
+                        let ws_s = ws.to_string();
+                        let _ = shell.places.send_wm2(&["WS_MOVE", &ws_s, &inst.id]).await;
+                    }
+                    if inst.wm_floating {
+                        let xs = inst.x.max(0).to_string();
+                        let ys = inst.y.max(TOP_BAR_H as i32).to_string();
+                        let ws_px = inst.w.max(240).to_string();
+                        let hs_px = inst.h.max(160).to_string();
+                        let _ = shell
+                            .places
+                            .send_wm2(&["FLOAT_SET", &inst.id, &xs, &ys, &ws_px, &hs_px])
+                            .await;
+                    }
+                }
+                let _ = shell.dispatch_instance_event(&inst.id, "init", "", "").await;
             }
         }
+        let locked = shell.places.wm_latest.sas || shell.places.wm_latest.outbox.status == "staged";
+        shell.input_locked_flag.store(locked, Ordering::Release);
 
         // First scene commit will flush as soon as OnNextFrameBegin delivers credits (immediately after initial present)
         Ok(shell)
@@ -1187,7 +1341,7 @@ impl HirselShell {
     fn persist_state(&self) {
         use std::io::Write as _;
         let st = PersistedState {
-            room: self.wm.latest.room.clone(),
+            room: self.places.wm_latest.room.clone(),
             theme: self.active_theme.clone(),
             audit_log: self.audit_log.clone(),
         };
@@ -1240,17 +1394,48 @@ impl HirselShell {
         }
     }
 
+    fn build_web_svc_dir(&self) -> Result<fidl::endpoints::ClientEnd<fio::DirectoryMarker>> {
+        let tx = self.tx.clone();
+        wm_input::spawn_allowlisted_web_svc_dir(
+            Arc::clone(&self.input_locked_flag),
+            move |action| match action {
+                wm_input::GlobalKeyAction::WmCmd(cmd) => {
+                    let _ = tx.unbounded_send(ShellMsg::WmCommand { cmd, reply: None });
+                }
+                wm_input::GlobalKeyAction::ToggleActivity => {
+                    let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                        cmd: "TOGGLE_ACTIVITY".into(),
+                        reply: None,
+                    });
+                    let _ = tx.unbounded_send(ShellMsg::ActivityTick);
+                }
+                wm_input::GlobalKeyAction::StageDemoEffect => {
+                    let _ = tx.unbounded_send(ShellMsg::StageEffect {
+                        effect: StagedHttpEffect {
+                            host: "127.0.0.1".into(),
+                            port: 7780,
+                            scheme: "http".into(),
+                            path: "/_hirsel/echo-target".into(),
+                            method: "POST".into(),
+                        },
+                        cost_micros: 250_000,
+                        summary: "POST_/repos/Ascending-AI/figments/pulls".into(),
+                        reply: None,
+                    });
+                }
+            },
+        )
+    }
+
     async fn launch_web_context(&mut self, domain: &'static str, url: &str) -> Result<()> {
         let provider = match &self.web_provider {
             Some(p) => p.clone(),
             None => return Ok(()),
         };
 
-        let svc_dir = fuchsia_fs::directory::open_in_namespace("/svc", fio::PERM_READABLE)
-            .context("open /svc for WebEngine Context")?;
-        let svc_client = svc_dir
-            .into_client_end()
-            .map_err(|_| anyhow::anyhow!("into_client_end(/svc) failed"))?;
+        let svc_client = self
+            .build_web_svc_dir()
+            .context("build allowlisted /svc with Keyboard proxy for WebEngine Context")?;
 
         let (context, context_server) = create_proxy::<fweb::ContextMarker>();
         provider.create(
@@ -1300,7 +1485,7 @@ impl HirselShell {
         let border_content = self.id_gen.next_content_id();
         let border_transform = self.id_gen.next_transform_id();
 
-        let init_rect = &self.wm.latest.layout.figments;
+        let init_rect = &self.places.wm_latest.layout.figments;
         self.flatland.create_viewport(
             &viewport_content,
             viewport_creation_token,
@@ -1355,11 +1540,9 @@ impl HirselShell {
         let Some(provider) = self.web_provider.clone() else {
             return Ok(None);
         };
-        let svc_dir = fuchsia_fs::directory::open_in_namespace("/svc", fio::PERM_READABLE)
-            .context("open /svc for shared browser Context")?;
-        let svc_client = svc_dir
-            .into_client_end()
-            .map_err(|_| anyhow::anyhow!("into_client_end(/svc) failed"))?;
+        let svc_client = self
+            .build_web_svc_dir()
+            .context("build allowlisted /svc with Keyboard proxy for shared browser Context")?;
         let (context, context_server) = create_proxy::<fweb::ContextMarker>();
         provider.create(
             fweb::CreateContextParams {
@@ -1422,7 +1605,7 @@ impl HirselShell {
             })
             .detach();
         }
-        let (_child_watcher, child_watcher_req) = create_proxy::<fland::ChildViewWatcherMarker>();
+        let (child_watcher, child_watcher_req) = create_proxy::<fland::ChildViewWatcherMarker>();
         let viewport_content = self.id_gen.next_content_id();
         let viewport_transform = self.id_gen.next_transform_id();
         self.flatland.create_viewport(
@@ -1436,6 +1619,17 @@ impl HirselShell {
         )?;
         self.flatland.create_transform(&viewport_transform)?;
         self.flatland.set_content(&viewport_transform, &viewport_content)?;
+        let tx_ref = self.tx.clone();
+        let sid_ref = surface_id.to_string();
+        fasync::Task::local(async move {
+            if let Ok(view_ref) = child_watcher.get_view_ref().await {
+                let _ = tx_ref.unbounded_send(ShellMsg::BrowserViewRef {
+                    surface_id: sid_ref,
+                    view_ref,
+                });
+            }
+        })
+        .detach();
         self.browser_surfaces.insert(
             surface_id.to_string(),
             BrowserSurfaceFrame {
@@ -1443,6 +1637,7 @@ impl HirselShell {
                 nav,
                 viewport_transform,
                 viewport_content,
+                view_ref: None,
                 current_url: url.to_string(),
                 attached: false,
             },
@@ -1450,9 +1645,27 @@ impl HirselShell {
         Ok(true)
     }
 
+    async fn respawn_eval_client(&mut self) {
+        if let Some(old) = self.eval_client.take() {
+            old.kill();
+        }
+        match EvalClient::spawn().await {
+            Ok(mut fresh) => {
+                for (uname, urec) in &self.repl.units {
+                    let _ = fresh.compile_unit(uname, &urec.source).await;
+                }
+                self.eval_client = Some(fresh);
+            }
+            Err(e) => warn!("Failed to respawn hirsel-eval after timeout: {e:#}"),
+        }
+    }
+
     async fn evaluate_wm_layout(&mut self, plan: &ScenePlan) -> Option<instances::WmLayoutPlan> {
+        // Never run user-editable `wm` code while SAS or Approval Ceremony is locked!
+        if !self.wm_custom_active || plan.sas || plan.outbox.status == "staged" {
+            return None;
+        }
         let flatland_ids = self.instances.flatland_ids();
-        let ev = self.eval_client.as_mut()?;
         let stdin = instances::build_wm_stdin(
             plan.w as u32,
             plan.h as u32,
@@ -1467,7 +1680,18 @@ impl HirselShell {
             plan.layout.web.is_some(),
             &flatland_ids,
         );
-        let res = ev.run_unit("wm", &stdin, 8 * 1024 * 1024).await.ok()?;
+        let run_res = match self.eval_client.as_mut() {
+            Some(ev) => ev.run_unit_bounded("wm", &stdin, 8 * 1024 * 1024, 500).await,
+            None => return None,
+        };
+        let res = match run_res {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("Custom `wm` unit failed/timed out ({e:#}); respawning hirsel-eval and falling back to hirsel-wm");
+                self.respawn_eval_client().await;
+                return None;
+            }
+        };
         if !res.ok {
             return None;
         }
@@ -1486,6 +1710,56 @@ impl HirselShell {
         Some(wm_plan)
     }
 
+    fn release_web_viewport(&self, vp: WebViewport) {
+        let zero = fland::ContentId { value: 0 };
+        let _ = self.flatland.set_hit_regions(&vp.border_transform, &[]);
+        let _ = self.flatland.set_content(&vp.border_transform, &zero);
+        let _ = self.flatland.release_filled_rect(&vp.border_content);
+        let _ = self.flatland.release_transform(&vp.border_transform);
+        let _ = self.flatland.set_content(&vp.viewport_transform, &zero);
+        let fut = self.flatland.release_viewport(&vp.viewport_content);
+        fasync::Task::local(async move {
+            let _ = fut.await;
+        })
+        .detach();
+        let _ = self.flatland.release_transform(&vp.viewport_transform);
+    }
+
+    /// Explicitly release Flatland images, transforms, and embedded browser viewports
+    /// ONLY when an instance is truly closed or moved out of Flatland (never on hide/tab/ws switch!).
+    fn destroy_instance_resources(&mut self, id: &str) {
+        let zero = fland::ContentId { value: 0 };
+        if let Some(p) = self.instance_panes.remove(id) {
+            if let Some(surf) = p.surface {
+                surf.release(&self.flatland);
+            }
+            let _ = self.flatland.set_hit_regions(&p.border_transform, &[]);
+            let _ = self.flatland.set_content(&p.transform, &zero);
+            let _ = self.flatland.release_transform(&p.transform);
+            let _ = self.flatland.set_content(&p.border_transform, &zero);
+            let _ = self.flatland.release_filled_rect(&p.border_content);
+            let _ = self.flatland.release_transform(&p.border_transform);
+        }
+        let prefix = format!("{id}::");
+        let doomed_keys: Vec<String> = self
+            .browser_surfaces
+            .keys()
+            .filter(|k| k.as_str() == id || k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for k in doomed_keys {
+            if let Some(bs) = self.browser_surfaces.remove(&k) {
+                let _ = self.flatland.set_content(&bs.viewport_transform, &zero);
+                let fut = self.flatland.release_viewport(&bs.viewport_content);
+                fasync::Task::local(async move {
+                    let _ = fut.await;
+                })
+                .detach();
+                let _ = self.flatland.release_transform(&bs.viewport_transform);
+            }
+        }
+    }
+
     fn place_border_and_inner(
         flatland: &fland::FlatlandProxy,
         border_transform: &fland::TransformId,
@@ -1493,6 +1767,7 @@ impl HirselShell {
         inner_transform: &fland::TransformId,
         rect: &RectJson,
         color: fland::ColorRgba,
+        is_floating: bool,
     ) -> Result<()> {
         let bx = (rect.x as i32 - BORDER_PX).max(0);
         let by = (rect.y as i32 - BORDER_PX).max(TOP_BAR_H as i32);
@@ -1504,12 +1779,29 @@ impl HirselShell {
             inner_transform,
             &fmath::Vec_ { x: rect.x as i32, y: rect.y as i32 },
         )?;
+        if is_floating {
+            let g = wm_input::RESIZE_STRIP_OUTER_PX;
+            flatland.set_hit_regions(
+                border_transform,
+                &[fland::HitRegion {
+                    region: fmath::RectF {
+                        x: -g,
+                        y: -g,
+                        width: (bw as f32) + g * 2.0,
+                        height: (bh as f32) + g * 2.0,
+                    },
+                    hit_test: fland::HitTestInteraction::Default,
+                }],
+            )?;
+        } else {
+            flatland.set_hit_regions(border_transform, &[])?;
+        }
         Ok(())
     }
 
-    /// Records a click on a window's title bar and toggles fullscreen if it's a double-click
-    /// (two clicks on the same window title within 450ms and 16px). Returns `true` if toggled.
-    fn handle_title_click(&mut self, window_id: &str, x: f32, y: f32) -> bool {
+    /// Detects a double-click on a window's title bar (within 450ms and 16px).
+    /// Callers route the toggle to `hirsel-wm` (`TOGGLE_FULLSCREEN <id>`).
+    fn check_title_double_click(&mut self, window_id: &str, x: f32, y: f32) -> bool {
         let now = std::time::Instant::now();
         let is_dbl = self
             .last_title_click
@@ -1523,15 +1815,37 @@ impl HirselShell {
             .unwrap_or(false);
         if is_dbl {
             self.last_title_click = None;
-            if self.fullscreen_window.as_deref() == Some(window_id) {
-                self.fullscreen_window = None;
-            } else {
-                self.fullscreen_window = Some(window_id.to_string());
-            }
             true
         } else {
             self.last_title_click = Some((window_id.to_string(), now, x, y));
             false
+        }
+    }
+
+    fn apply_move_preview_offset(&self, win_id: &str, r: &RectJson) -> RectJson {
+        if let wm_input::PointerOp::MoveFloating {
+            win_id: ref target,
+            cur_x,
+            cur_y,
+            moved: true,
+            ..
+        } = self.pointer_op
+        {
+            if target == win_id {
+                return RectJson {
+                    x: cur_x.max(0) as u64,
+                    y: cur_y.max(TOP_BAR_H as i32) as u64,
+                    w: r.w,
+                    h: r.h,
+                };
+            }
+        }
+        r.clone()
+    }
+
+    fn push_unique_transform(list: &mut Vec<fland::TransformId>, tid: fland::TransformId) {
+        if !list.iter().any(|t| t.value == tid.value) && list.len() < 64 {
+            list.push(tid);
         }
     }
 
@@ -1541,77 +1855,11 @@ impl HirselShell {
             return Ok(());
         }
         self.scene_dirty = false;
-        let mut plan = self.wm.latest.clone();
-        let sw = plan.w as u32;
-        let sh = plan.h as u32;
-
-        // Evaluate live-editable Hirsel `wm` unit for dynamic multi-window + Flatland instance layout!
-        let mut wm_layout = self.evaluate_wm_layout(&plan).await;
-        let mut dynamic_panes: Vec<(String, instances::LayoutRect)> = Vec::new();
-        if let Some(ref wl) = wm_layout {
-            if let Some(r) = wl.figments {
-                plan.layout.figments = RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 };
-            }
-            if let Some(r) = wl.vm_dev {
-                plan.layout.vm_dev = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
-            }
-            if let Some(r) = wl.activity {
-                plan.layout.activity = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
-            }
-            if let Some(r) = wl.web {
-                plan.layout.web = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
-            }
-            dynamic_panes = wl.panes.clone();
-        }
-
-        // Apply fullscreen override if the user double-clicked a window's title bar (or toggled F11).
-        if let Some(ref fs_id) = self.fullscreen_window.clone() {
-            let still_open = match fs_id.as_str() {
-                "vm_dev" => plan.layout.vm_dev.is_some(),
-                "activity" => plan.layout.activity.is_some(),
-                "web_untrusted" => plan.layout.web.is_some(),
-                other => dynamic_panes.iter().any(|(id, _)| id == other),
-            };
-            if !still_open {
-                self.fullscreen_window = None;
-            } else {
-                let work_x = 10u64;
-                let work_y = (TOP_BAR_H as u64) + 10;
-                let work_w = (sw as u64).saturating_sub(20).max(64);
-                let work_h = (sh as u64).saturating_sub(work_y + 10).max(64);
-                let full_rj = RectJson { x: work_x, y: work_y, w: work_w, h: work_h };
-                let full_lr = instances::LayoutRect {
-                    x: work_x as i32,
-                    y: work_y as i32,
-                    w: work_w as i32,
-                    h: work_h as i32,
-                };
-                plan.layout.vm_dev = if fs_id == "vm_dev" { Some(full_rj.clone()) } else { None };
-                plan.layout.activity = if fs_id == "activity" { Some(full_rj.clone()) } else { None };
-                plan.layout.web = if fs_id == "web_untrusted" { Some(full_rj) } else { None };
-                dynamic_panes = if dynamic_panes.iter().any(|(id, _)| id == fs_id) {
-                    vec![(fs_id.clone(), full_lr)]
-                } else {
-                    Vec::new()
-                };
-                if let Some(ref mut wl) = wm_layout {
-                    wl.vm_dev = if fs_id == "vm_dev" { Some(full_lr) } else { None };
-                    wl.activity = if fs_id == "activity" { Some(full_lr) } else { None };
-                    wl.web = if fs_id == "web_untrusted" { Some(full_lr) } else { None };
-                    wl.panes = dynamic_panes.clone();
-                }
-            }
-        }
-        self.wm_last_layout = wm_layout;
-
-        // Lazily spawn isolated Chromium Context #2 when web pane is toggled ON (separate :7712 server!)
-        if plan.layout.web.is_some() && self.untrusted_web.is_none() {
-            if let Err(e) =
-                self.launch_web_context("web_untrusted", "http://127.0.0.1:7712/untrusted").await
-            {
-                error!("Failed to launch untrusted Chromium context: {e:?}");
-            }
-        }
+        let mut plan = self.places.wm_latest.clone();
+        let sw = (plan.w as u32).max(320);
+        let sh = (plan.h as u32).max(240);
+        let locked = plan.sas || plan.outbox.status == "staged";
+        self.input_locked_flag.store(locked, Ordering::Release);
 
         // Whole-OS 6-room palette (synced between Flatland compositor, vm-dev, and Figments!)
         let theme = self.active_theme.clone();
@@ -1619,10 +1867,10 @@ impl HirselShell {
         let bg_col = painter::rgba_to_f(pal.ground);
         self.flatland.set_solid_fill(&self.bg_content, &bg_col, &fmath::SizeU { width: sw, height: sh })?;
 
-        // Re-create top bar surface if screen width changed
+        // Re-create top bar surface if screen width changed (explicitly releasing old image!)
         if self.top_bar_surface.width != sw {
             let cid = self.id_gen.next_content_id();
-            self.top_bar_surface = painter::CpuSurface::new(
+            let new_surf = painter::CpuSurface::new(
                 "hirsel-top-bar",
                 sw,
                 TOP_BAR_H,
@@ -1631,412 +1879,689 @@ impl HirselShell {
                 fland::BlendMode::Src,
             )
             .await?;
-            self.flatland.set_content(&self.top_bar_transform, &self.top_bar_surface.content_id)?;
+            self.flatland.set_content(&self.top_bar_transform, &new_surf.content_id)?;
+            self.flatland.set_hit_regions(
+                &self.top_bar_transform,
+                &[fland::HitRegion {
+                    region: fmath::RectF { x: 0.0, y: 0.0, width: sw as f32, height: TOP_BAR_H as f32 },
+                    hit_test: fland::HitTestInteraction::Default,
+                }],
+            )?;
+            let old = std::mem::replace(&mut self.top_bar_surface, new_surf);
+            old.release(&self.flatland);
+        }
+        if locked {
+            self.pointer_op = wm_input::PointerOp::Default;
+            self.sys_menu_open = false;
         }
         let toast = self.powerbox_toast.clone();
         let menu_open = self.sys_menu_open;
         self.top_bar_surface
             .paint_with(|c| painter::paint_top_bar(c, &plan, &theme, &toast, menu_open));
 
-        // Detach dynamic layers cleanly before re-attaching in exact security Z-order
-        if self.top_bar_attached {
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.top_bar_transform);
-            self.top_bar_attached = false;
-        }
-        if self.sys_menu_attached {
-            let _ = self.flatland.set_hit_regions(&self.sys_menu_transform, &[]);
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.sys_menu_transform);
+        // ── LOCK-FIRST FAST PATH (SAS / Approval Ceremony) ──────────────────────
+        // Attach full-screen dim, ceremony card, and topmost `SetInfiniteHitRegion`
+        // input shield + clear auto-focus & claim root focus BEFORE touching any
+        // untrusted pane or user-editable `wm` unit!
+        if locked {
+            self.flatland.replace_children(&self.layer_chrome, &[self.top_bar_transform])?;
+            self.top_bar_attached = true;
+            self.flatland.replace_children(&self.layer_popup, &[])?;
             self.sys_menu_attached = false;
+            self.flatland.replace_children(&self.layer_drag_preview, &[])?;
+
+            if let Some(ref cr) = plan.layout.ceremony {
+                let cw = cr.w.max(240) as u32;
+                let ch = cr.h.max(160) as u32;
+                let need_alloc = self
+                    .ceremony_surface
+                    .as_ref()
+                    .map(|s| s.width != cw || s.height != ch)
+                    .unwrap_or(true);
+                if need_alloc {
+                    let cid = self.id_gen.next_content_id();
+                    let surf = painter::CpuSurface::new(
+                        "hirsel-ceremony",
+                        cw,
+                        ch,
+                        &self.flatland,
+                        cid,
+                        fland::BlendMode::SrcOver,
+                    )
+                    .await?;
+                    self.flatland.set_content(&self.ceremony_transform, &surf.content_id)?;
+                    if let Some(old) = self.ceremony_surface.replace(surf) {
+                        old.release(&self.flatland);
+                    }
+                }
+                if let Some(ref surf) = self.ceremony_surface {
+                    let host = SAS_HOSTS[self.sas_host_idx % SAS_HOSTS.len()];
+                    let slen = self.sas_secret_input.len();
+                    let stxt = self.sas_status.clone();
+                    surf.paint_with(|c| painter::paint_ceremony_card(c, &plan, host, slen, &stxt));
+                }
+                // Full-screen dim scrim (0..sw, 0..sh) so even top bar cannot be clicked around during lock
+                self.flatland.set_solid_fill(
+                    &self.dim_content,
+                    &rgba_f(0.04, 0.03, 0.02, 0.62),
+                    &fmath::SizeU { width: sw, height: sh },
+                )?;
+                self.flatland.set_translation(&self.dim_transform, &fmath::Vec_ { x: 0, y: 0 })?;
+                self.flatland.set_translation(
+                    &self.ceremony_transform,
+                    &fmath::Vec_ { x: cr.x as i32, y: cr.y as i32 },
+                )?;
+                self.flatland.replace_children(&self.layer_dim, &[self.dim_transform])?;
+                self.flatland.replace_children(&self.layer_ceremony, &[self.ceremony_transform])?;
+                self.flatland
+                    .replace_children(&self.layer_input_shield, &[self.input_shield_transform])?;
+                self.ceremony_attached = true;
+            }
+            self.apply_focus(&plan);
+            self.present_credits = self.present_credits.saturating_sub(1);
+            self.flatland.present(fland::PresentArgs {
+                requested_presentation_time: Some(0),
+                ..Default::default()
+            })?;
+            return Ok(());
         }
-        if self.web_bar_attached {
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.web_bar_transform);
-            self.web_bar_attached = false;
-        }
-        if let Some(ref mut fig) = self.figments_web {
-            if fig.attached {
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &fig.border_transform);
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &fig.viewport_transform);
-                fig.attached = false;
+
+        // Unlocked: clear lockdown layers immediately
+        self.flatland.replace_children(&self.layer_dim, &[])?;
+        self.flatland.replace_children(&self.layer_ceremony, &[])?;
+        self.flatland.replace_children(&self.layer_input_shield, &[])?;
+        self.ceremony_attached = false;
+
+        // Optional custom live-editable `/data/units/wm.hirsel` override (only when user customized `wm`)
+        let custom_wm_layout = self.evaluate_wm_layout(&plan).await;
+        self.wm_last_layout = custom_wm_layout.clone();
+
+        // Build effective visible placement list from either custom `wm` override or pure-Hirsel `hirsel-wm`
+        let effective_windows: Vec<places_client::PlacedWinJson> = if let Some(ref wl) = custom_wm_layout {
+            let mut list = Vec::new();
+            let mut z = 1u64;
+            if let Some(r) = wl.figments {
+                plan.layout.figments = RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 };
+                list.push(places_client::PlacedWinJson {
+                    id: "figments".into(),
+                    domain: "figments".into(),
+                    ws: plan.active_ws,
+                    placement: "tiled".into(),
+                    layer: "tiled".into(),
+                    visible: true,
+                    focused: plan.focused == "figments",
+                    tabbed: false,
+                    col: 0,
+                    tab_idx: 0,
+                    tab_count: 1,
+                    x: r.x as u64,
+                    y: r.y as u64,
+                    w: r.w as u64,
+                    h: r.h as u64,
+                    z,
+                });
+                z += 1;
+            }
+            if let Some(r) = wl.vm_dev {
+                plan.layout.vm_dev = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+                list.push(places_client::PlacedWinJson {
+                    id: "vm_dev".into(),
+                    domain: "vm_dev".into(),
+                    ws: plan.active_ws,
+                    placement: "tiled".into(),
+                    layer: "tiled".into(),
+                    visible: true,
+                    focused: plan.focused == "vm_dev",
+                    tabbed: false,
+                    col: 1,
+                    tab_idx: 0,
+                    tab_count: 1,
+                    x: r.x as u64,
+                    y: r.y as u64,
+                    w: r.w as u64,
+                    h: r.h as u64,
+                    z,
+                });
+                z += 1;
+            }
+            if let Some(r) = wl.activity {
+                plan.layout.activity = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+                list.push(places_client::PlacedWinJson {
+                    id: "activity".into(),
+                    domain: "activity".into(),
+                    ws: plan.active_ws,
+                    placement: "tiled".into(),
+                    layer: "tiled".into(),
+                    visible: true,
+                    focused: plan.focused == "activity",
+                    tabbed: false,
+                    col: 1,
+                    tab_idx: 0,
+                    tab_count: 1,
+                    x: r.x as u64,
+                    y: r.y as u64,
+                    w: r.w as u64,
+                    h: r.h as u64,
+                    z,
+                });
+                z += 1;
+            }
+            if let Some(r) = wl.web {
+                plan.layout.web = Some(RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 });
+                list.push(places_client::PlacedWinJson {
+                    id: "web_untrusted".into(),
+                    domain: "web_untrusted".into(),
+                    ws: plan.active_ws,
+                    placement: "tiled".into(),
+                    layer: "tiled".into(),
+                    visible: true,
+                    focused: plan.focused == "web_untrusted",
+                    tabbed: false,
+                    col: 1,
+                    tab_idx: 0,
+                    tab_count: 1,
+                    x: r.x as u64,
+                    y: r.y as u64,
+                    w: r.w as u64,
+                    h: r.h as u64,
+                    z,
+                });
+                z += 1;
+            }
+            for (pid, r) in &wl.panes {
+                list.push(places_client::PlacedWinJson {
+                    id: pid.clone(),
+                    domain: "native_unit".into(),
+                    ws: plan.active_ws,
+                    placement: "tiled".into(),
+                    layer: "tiled".into(),
+                    visible: true,
+                    focused: plan.focused == *pid || self.focused_instance.as_deref() == Some(pid.as_str()),
+                    tabbed: false,
+                    col: 1,
+                    tab_idx: 0,
+                    tab_count: 1,
+                    x: r.x as u64,
+                    y: r.y as u64,
+                    w: r.w as u64,
+                    h: r.h as u64,
+                    z,
+                });
+                z += 1;
+            }
+            list
+        } else {
+            let mut list: Vec<places_client::PlacedWinJson> =
+                plan.windows.iter().filter(|w| w.visible && w.w > 0 && w.h > 0).cloned().collect();
+            list.sort_by_key(|w| w.z);
+            list
+        };
+
+        // Lazily spawn isolated Chromium Context #2 when web pane is visible
+        if effective_windows.iter().any(|w| w.id == "web_untrusted") && self.untrusted_web.is_none() {
+            if let Err(e) =
+                self.launch_web_context("web_untrusted", "http://127.0.0.1:7712/untrusted").await
+            {
+                error!("Failed to launch untrusted Chromium context: {e:?}");
             }
         }
-        if self.dev_attached {
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.dev_border_transform);
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.dev_transform);
-            self.dev_attached = false;
-        }
-        if self.activity_attached {
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.activity_border_transform);
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.activity_transform);
-            self.activity_attached = false;
+
+        let mut tiled_children: Vec<fland::TransformId> = Vec::new();
+        let mut floating_children: Vec<fland::TransformId> = Vec::new();
+        let mut fullscreen_children: Vec<fland::TransformId> = Vec::new();
+        let mut tab_bar_children: Vec<fland::TransformId> = Vec::new();
+        let mut chrome_children: Vec<fland::TransformId> = Vec::new();
+        let mut popup_children: Vec<fland::TransformId> = Vec::new();
+        let mut drag_children: Vec<fland::TransformId> = Vec::new();
+
+        self.dev_attached = false;
+        self.activity_attached = false;
+        self.web_bar_attached = false;
+        if let Some(ref mut fig) = self.figments_web {
+            fig.attached = false;
         }
         if let Some(ref mut web) = self.untrusted_web {
-            if web.attached {
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &web.border_transform);
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &web.viewport_transform);
-                web.attached = false;
-            }
+            web.attached = false;
         }
-        for pane in self.instance_panes.values_mut() {
-            if pane.attached {
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &pane.border_transform);
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &pane.transform);
-                pane.attached = false;
-            }
+        for p in self.instance_panes.values_mut() {
+            p.attached = false;
         }
-        for bsurf in self.browser_surfaces.values_mut() {
-            if bsurf.attached {
-                let _ = self.flatland.remove_child(&self.ui_root_transform, &bsurf.viewport_transform);
-                bsurf.attached = false;
-            }
-        }
-        if self.ceremony_attached {
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.dim_transform);
-            let _ = self.flatland.remove_child(&self.ui_root_transform, &self.ceremony_transform);
-            self.ceremony_attached = false;
+        for bs in self.browser_surfaces.values_mut() {
+            bs.attached = false;
         }
 
-        // Layer 1: Figments Chromium Viewport #1 (quiet stone hairline unfocused, room accent focused)
-        if self.fullscreen_window.is_none()
-            && let Some(ref mut fig) = self.figments_web
-        {
-            let r = &plan.layout.figments;
-            let col = if plan.focused == "figments" {
-                painter::rgba_to_f(pal.cobalt)
-            } else {
-                painter::rgba_to_f(pal.line_strong)
-            };
-            self.flatland.set_viewport_properties(
-                &fig.viewport_content,
-                &fland::ViewportProperties {
-                    logical_size: Some(fmath::SizeU { width: r.w as u32, height: r.h as u32 }),
-                    ..Default::default()
-                },
-            )?;
-            Self::place_border_and_inner(
-                &self.flatland,
-                &fig.border_transform,
-                &fig.border_content,
-                &fig.viewport_transform,
-                r,
-                col,
-            )?;
-            self.flatland.add_child(&self.ui_root_transform, &fig.border_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &fig.viewport_transform)?;
-            fig.attached = true;
-        }
-
-        // Layer 2: Structured System Shell (`hirsel-sh` + optional x64 Linux 6.1.102 AMD-SVM MicroVM)
-        if let Some(ref r) = plan.layout.vm_dev {
-            let rw = r.w.max(64) as u32;
-            let rh = r.h.max(64) as u32;
-            let need_alloc = self
-                .dev_surface
-                .as_ref()
-                .map(|s| s.width != rw || s.height != rh)
-                .unwrap_or(true);
-            if need_alloc {
-                let cid = self.id_gen.next_content_id();
-                let surf = painter::CpuSurface::new(
-                    "hirsel-shell-pane",
-                    rw,
-                    rh,
-                    &self.flatland,
-                    cid,
-                    fland::BlendMode::Src,
-                )
-                .await?;
-                self.flatland.set_content(&self.dev_transform, &surf.content_id)?;
-                self.dev_surface = Some(surf);
-            }
-            let cols = (rw.saturating_sub(32) / 8).max(24) as usize;
-            let rows = (rh.saturating_sub(84) / 15).max(8) as usize;
-            self.dev_vt.resize(cols, rows);
-            let shell_cols = painter::shell_cols_for_width(rw);
-            self.shell_state.reflow_for_cols(shell_cols);
-            if let Some(ref surf) = self.dev_surface {
-                surf.paint_with(|c| {
-                    painter::paint_shell_pane(c, &plan, &theme, &self.shell_state, self.vm_ready)
-                });
-            }
-            let col = if plan.focused == "vm_dev" {
-                painter::rgba_to_f(pal.sap)
-            } else {
-                painter::rgba_to_f(pal.line_strong)
-            };
-            Self::place_border_and_inner(
-                &self.flatland,
-                &self.dev_border_transform,
-                &self.dev_border_content,
-                &self.dev_transform,
-                r,
-                col,
-            )?;
-            self.flatland.add_child(&self.ui_root_transform, &self.dev_border_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &self.dev_transform)?;
-            self.dev_attached = true;
-        }
-
-        // Layer 2b: Activity Manager split pane (real Zircon kernel & process telemetry + live Hirsel view)
-        if let Some(ref r) = plan.layout.activity {
-            let rw = r.w.max(64) as u32;
-            let rh = r.h.max(64) as u32;
-            let need_alloc = self
-                .activity_surface
-                .as_ref()
-                .map(|s| s.width != rw || s.height != rh)
-                .unwrap_or(true);
-            if need_alloc {
-                let cid = self.id_gen.next_content_id();
-                let surf = painter::CpuSurface::new(
-                    "hirsel-activity",
-                    rw,
-                    rh,
-                    &self.flatland,
-                    cid,
-                    fland::BlendMode::Src,
-                )
-                .await?;
-                self.flatland.set_content(&self.activity_transform, &surf.content_id)?;
-                self.activity_surface = Some(surf);
-            }
-            if let Some(ref surf) = self.activity_surface {
-                surf.paint_with(|c| {
-                    painter::paint_activity_pane(
-                        c,
-                        &plan,
-                        &theme,
-                        &self.activity.latest,
-                        &self.app_registry.activity_view,
-                    )
-                });
-            }
-            let col = if plan.focused == "activity" {
-                painter::rgba_to_f(pal.cobalt)
-            } else {
-                painter::rgba_to_f(pal.line_strong)
-            };
-            Self::place_border_and_inner(
-                &self.flatland,
-                &self.activity_border_transform,
-                &self.activity_border_content,
-                &self.activity_transform,
-                r,
-                col,
-            )?;
-            self.flatland.add_child(&self.ui_root_transform, &self.activity_border_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &self.activity_transform)?;
-            self.activity_attached = true;
-        }
-
-        // Layer 3: Isolated Untrusted Chromium Viewport #2 + 28px Compositor-Owned Origin Bar (Ochre accent)
-        if let (Some(r), Some(web)) = (&plan.layout.web, &mut self.untrusted_web) {
-            let col = if plan.focused == "web_untrusted" {
-                painter::rgba_to_f(pal.ochre)
-            } else {
-                painter::rgba_to_f(pal.line_strong)
-            };
-            let wb_w = r.w.max(64) as u32;
-            let need_bar = self
-                .web_bar_surface
-                .as_ref()
-                .map(|s| s.width != wb_w)
-                .unwrap_or(true);
-            if need_bar {
-                let cid = self.id_gen.next_content_id();
-                let surf = painter::CpuSurface::new(
-                    "hirsel-web-origin-bar",
-                    wb_w,
-                    WEB_BAR_H,
-                    &self.flatland,
-                    cid,
-                    fland::BlendMode::Src,
-                )
-                .await?;
-                self.flatland.set_content(&self.web_bar_transform, &surf.content_id)?;
-                self.web_bar_surface = Some(surf);
-            }
-            if let Some(ref surf) = self.web_bar_surface {
-                let orig = self.untrusted_origin.clone();
-                let foc = plan.focused == "web_untrusted";
-                surf.paint_with(|c| painter::paint_web_origin_bar(c, &theme, &orig, foc));
-            }
-            let inner_h = (r.h as u32).saturating_sub(WEB_BAR_H).max(64);
-            self.flatland.set_viewport_properties(
-                &web.viewport_content,
-                &fland::ViewportProperties {
-                    logical_size: Some(fmath::SizeU { width: r.w as u32, height: inner_h }),
-                    ..Default::default()
-                },
-            )?;
-            Self::place_border_and_inner(
-                &self.flatland,
-                &web.border_transform,
-                &web.border_content,
-                &web.viewport_transform,
-                r,
-                col,
-            )?;
-            self.flatland.set_translation(
-                &self.web_bar_transform,
-                &fmath::Vec_ { x: r.x as i32, y: r.y as i32 },
-            )?;
-            self.flatland.set_translation(
-                &web.viewport_transform,
-                &fmath::Vec_ { x: r.x as i32, y: r.y as i32 + WEB_BAR_H as i32 },
-            )?;
-            self.flatland.add_child(&self.ui_root_transform, &web.border_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &self.web_bar_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &web.viewport_transform)?;
-            self.web_bar_attached = true;
-            web.attached = true;
-        }
-
-        // Layer 3b: Dynamic Flatland `ui@1` Instance Panes + Multi-Frame Isolated Browser Surfaces
         let mut new_hitboxes: Vec<flatland_ui::UiHitBox> = Vec::new();
-        let mut active_surface_ids: Vec<String> = Vec::new();
-        let active_pane_ids: Vec<String> = dynamic_panes.iter().map(|(id, _)| id.clone()).collect();
-        self.instance_panes.retain(|k, _| active_pane_ids.contains(k));
 
-        for (inst_id, rect) in &dynamic_panes {
-            let Some(inst) = self.instances.get(inst_id).cloned() else {
-                continue;
+        for pw in &effective_windows {
+            let base_rect = RectJson { x: pw.x, y: pw.y, w: pw.w, h: pw.h };
+            let r = self.apply_move_preview_offset(&pw.id, &base_rect);
+            let is_floating = pw.layer == "floating";
+            let bucket: &mut Vec<fland::TransformId> = match pw.layer.as_str() {
+                "fullscreen" => &mut fullscreen_children,
+                "floating" => &mut floating_children,
+                _ => &mut tiled_children,
             };
-            let rw = rect.w.max(64) as u32;
-            let rh = rect.h.max(64) as u32;
-            if !self.instance_panes.contains_key(inst_id) {
-                let border_transform = self.id_gen.next_transform_id();
-                let border_content = self.id_gen.next_content_id();
-                let transform = self.id_gen.next_transform_id();
-                self.flatland.create_transform(&border_transform)?;
-                self.flatland.create_filled_rect(&border_content)?;
-                self.flatland.set_content(&border_transform, &border_content)?;
-                self.flatland.create_transform(&transform)?;
-                self.instance_panes.insert(
-                    inst_id.clone(),
-                    InstancePaneSurface {
-                        border_transform,
-                        border_content,
-                        transform,
-                        surface: None,
-                        attached: false,
-                    },
-                );
-            }
-            let need_alloc = self
-                .instance_panes
-                .get(inst_id)
-                .and_then(|p| p.surface.as_ref())
-                .map(|s| s.width != rw || s.height != rh)
-                .unwrap_or(true);
-            if need_alloc {
-                let cid = self.id_gen.next_content_id();
-                let surf = painter::CpuSurface::new(
-                    &format!("hirsel-ui-{inst_id}"),
-                    rw,
-                    rh,
-                    &self.flatland,
-                    cid,
-                    fland::BlendMode::Src,
-                )
-                .await?;
-                if let Some(p) = self.instance_panes.get_mut(inst_id) {
-                    self.flatland.set_content(&p.transform, &surf.content_id)?;
-                    p.surface = Some(surf);
-                }
-            }
-            let is_focused = self.focused_instance.as_deref() == Some(inst_id.as_str());
-            let mut pane_surfaces: Vec<flatland_ui::SurfaceSlot> = Vec::new();
-            if let Some(p) = self.instance_panes.get(inst_id)
-                && let Some(ref surf) = p.surface
-            {
-                let mut out_opt = None;
-                surf.paint_with(|c| {
-                    out_opt = Some(flatland_ui::paint_instance_pane(
-                        c,
-                        *rect,
-                        &inst,
-                        &self.instances,
-                        is_focused,
-                        &theme,
-                    ));
-                });
-                if let Some(out) = out_opt {
-                    new_hitboxes.extend(out.hitboxes);
-                    pane_surfaces.extend(out.surfaces);
-                }
-                let col = if is_focused {
-                    painter::rgba_to_f(pal.cobalt)
-                } else {
-                    painter::rgba_to_f(pal.line_strong)
-                };
-                let rj = RectJson {
-                    x: rect.x as u64,
-                    y: rect.y as u64,
-                    w: rect.w as u64,
-                    h: rect.h as u64,
-                };
-                Self::place_border_and_inner(
-                    &self.flatland,
-                    &p.border_transform,
-                    &p.border_content,
-                    &p.transform,
-                    &rj,
-                    col,
-                )?;
-                self.flatland.add_child(&self.ui_root_transform, &p.border_transform)?;
-                self.flatland.add_child(&self.ui_root_transform, &p.transform)?;
-            }
-            if let Some(p) = self.instance_panes.get_mut(inst_id) {
-                p.attached = true;
-            }
 
-            // Attach embedded foreign surfaces (`ui.surface("browser", id, url)`) above the pane surface
-            for slot in pane_surfaces {
-                if slot.kind == "browser" && slot.w >= 64 && slot.h >= 64 {
-                    active_surface_ids.push(slot.surface_id.clone());
-                    if self
-                        .ensure_browser_surface(
-                            &slot.surface_id,
-                            &slot.url,
-                            slot.w as u32,
-                            slot.h as u32,
-                        )
-                        .await
-                        .unwrap_or(false)
-                        && let Some(bs) = self.browser_surfaces.get_mut(&slot.surface_id)
-                    {
-                        let _ = self.flatland.set_viewport_properties(
-                            &bs.viewport_content,
+            match pw.id.as_str() {
+                "figments" => {
+                    if let Some(ref mut fig) = self.figments_web {
+                        let col = if plan.focused == "figments" {
+                            painter::rgba_to_f(pal.cobalt)
+                        } else {
+                            painter::rgba_to_f(pal.line_strong)
+                        };
+                        self.flatland.set_viewport_properties(
+                            &fig.viewport_content,
                             &fland::ViewportProperties {
                                 logical_size: Some(fmath::SizeU {
-                                    width: slot.w as u32,
-                                    height: slot.h as u32,
+                                    width: r.w.max(64) as u32,
+                                    height: r.h.max(64) as u32,
                                 }),
                                 ..Default::default()
                             },
+                        )?;
+                        Self::place_border_and_inner(
+                            &self.flatland,
+                            &fig.border_transform,
+                            &fig.border_content,
+                            &fig.viewport_transform,
+                            &r,
+                            col,
+                            is_floating,
+                        )?;
+                        Self::push_unique_transform(bucket, fig.border_transform);
+                        Self::push_unique_transform(bucket, fig.viewport_transform);
+                        fig.attached = true;
+                    }
+                }
+                "vm_dev" => {
+                    let rw = r.w.max(64) as u32;
+                    let rh = r.h.max(64) as u32;
+                    let need_alloc = self
+                        .dev_surface
+                        .as_ref()
+                        .map(|s| s.width != rw || s.height != rh)
+                        .unwrap_or(true);
+                    if need_alloc {
+                        let cid = self.id_gen.next_content_id();
+                        let surf = painter::CpuSurface::new(
+                            "hirsel-shell-pane",
+                            rw,
+                            rh,
+                            &self.flatland,
+                            cid,
+                            fland::BlendMode::Src,
+                        )
+                        .await?;
+                        self.flatland.set_content(&self.dev_transform, &surf.content_id)?;
+                        if let Some(old) = self.dev_surface.replace(surf) {
+                            old.release(&self.flatland);
+                        }
+                    }
+                    let cols = (rw.saturating_sub(32) / 8).max(24) as usize;
+                    let rows = (rh.saturating_sub(84) / 15).max(8) as usize;
+                    self.dev_vt.resize(cols, rows);
+                    let shell_cols = painter::shell_cols_for_width(rw);
+                    self.shell_state.reflow_for_cols(shell_cols);
+                    if let Some(ref surf) = self.dev_surface {
+                        surf.paint_with(|c| {
+                            painter::paint_shell_pane(c, &plan, &theme, &self.shell_state, self.vm_ready)
+                        });
+                    }
+                    let col = if plan.focused == "vm_dev" {
+                        painter::rgba_to_f(pal.sap)
+                    } else {
+                        painter::rgba_to_f(pal.line_strong)
+                    };
+                    Self::place_border_and_inner(
+                        &self.flatland,
+                        &self.dev_border_transform,
+                        &self.dev_border_content,
+                        &self.dev_transform,
+                        &r,
+                        col,
+                        is_floating,
+                    )?;
+                    Self::push_unique_transform(bucket, self.dev_border_transform);
+                    Self::push_unique_transform(bucket, self.dev_transform);
+                    self.dev_attached = true;
+                }
+                "activity" => {
+                    let rw = r.w.max(64) as u32;
+                    let rh = r.h.max(64) as u32;
+                    let need_alloc = self
+                        .activity_surface
+                        .as_ref()
+                        .map(|s| s.width != rw || s.height != rh)
+                        .unwrap_or(true);
+                    if need_alloc {
+                        let cid = self.id_gen.next_content_id();
+                        let surf = painter::CpuSurface::new(
+                            "hirsel-activity",
+                            rw,
+                            rh,
+                            &self.flatland,
+                            cid,
+                            fland::BlendMode::Src,
+                        )
+                        .await?;
+                        self.flatland.set_content(&self.activity_transform, &surf.content_id)?;
+                        if let Some(old) = self.activity_surface.replace(surf) {
+                            old.release(&self.flatland);
+                        }
+                    }
+                    if let Some(ref surf) = self.activity_surface {
+                        surf.paint_with(|c| {
+                            painter::paint_activity_pane(
+                                c,
+                                &plan,
+                                &theme,
+                                &self.activity.latest,
+                                &self.app_registry.activity_view,
+                            )
+                        });
+                    }
+                    let col = if plan.focused == "activity" {
+                        painter::rgba_to_f(pal.cobalt)
+                    } else {
+                        painter::rgba_to_f(pal.line_strong)
+                    };
+                    Self::place_border_and_inner(
+                        &self.flatland,
+                        &self.activity_border_transform,
+                        &self.activity_border_content,
+                        &self.activity_transform,
+                        &r,
+                        col,
+                        is_floating,
+                    )?;
+                    Self::push_unique_transform(bucket, self.activity_border_transform);
+                    Self::push_unique_transform(bucket, self.activity_transform);
+                    self.activity_attached = true;
+                }
+                "web_untrusted" => {
+                    if let Some(ref mut web) = self.untrusted_web {
+                        let col = if plan.focused == "web_untrusted" {
+                            painter::rgba_to_f(pal.ochre)
+                        } else {
+                            painter::rgba_to_f(pal.line_strong)
+                        };
+                        let wb_w = r.w.max(64) as u32;
+                        let need_bar = self
+                            .web_bar_surface
+                            .as_ref()
+                            .map(|s| s.width != wb_w)
+                            .unwrap_or(true);
+                        if need_bar {
+                            let cid = self.id_gen.next_content_id();
+                            let surf = painter::CpuSurface::new(
+                                "hirsel-web-origin-bar",
+                                wb_w,
+                                WEB_BAR_H,
+                                &self.flatland,
+                                cid,
+                                fland::BlendMode::Src,
+                            )
+                            .await?;
+                            self.flatland.set_content(&self.web_bar_transform, &surf.content_id)?;
+                            if let Some(old) = self.web_bar_surface.replace(surf) {
+                                old.release(&self.flatland);
+                            }
+                        }
+                        if let Some(ref surf) = self.web_bar_surface {
+                            let orig = self.untrusted_origin.clone();
+                            let foc = plan.focused == "web_untrusted";
+                            surf.paint_with(|c| painter::paint_web_origin_bar(c, &theme, &orig, foc));
+                        }
+                        let inner_h = (r.h as u32).saturating_sub(WEB_BAR_H).max(64);
+                        self.flatland.set_viewport_properties(
+                            &web.viewport_content,
+                            &fland::ViewportProperties {
+                                logical_size: Some(fmath::SizeU { width: wb_w, height: inner_h }),
+                                ..Default::default()
+                            },
+                        )?;
+                        Self::place_border_and_inner(
+                            &self.flatland,
+                            &web.border_transform,
+                            &web.border_content,
+                            &web.viewport_transform,
+                            &r,
+                            col,
+                            is_floating,
+                        )?;
+                        self.flatland.set_translation(
+                            &self.web_bar_transform,
+                            &fmath::Vec_ { x: r.x as i32, y: r.y as i32 },
+                        )?;
+                        self.flatland.set_hit_regions(
+                            &self.web_bar_transform,
+                            &[fland::HitRegion {
+                                region: fmath::RectF {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    width: wb_w as f32,
+                                    height: WEB_BAR_H as f32,
+                                },
+                                hit_test: fland::HitTestInteraction::Default,
+                            }],
+                        )?;
+                        self.flatland.set_translation(
+                            &web.viewport_transform,
+                            &fmath::Vec_ { x: r.x as i32, y: r.y as i32 + WEB_BAR_H as i32 },
+                        )?;
+                        Self::push_unique_transform(bucket, web.border_transform);
+                        Self::push_unique_transform(bucket, self.web_bar_transform);
+                        Self::push_unique_transform(bucket, web.viewport_transform);
+                        self.web_bar_attached = true;
+                        web.attached = true;
+                    }
+                }
+                inst_id => {
+                    let Some(inst) = self.instances.get(inst_id).cloned() else {
+                        continue;
+                    };
+                    if inst.target != instances::RenderTarget::Flatland {
+                        continue;
+                    }
+                    let rw = r.w.max(64) as u32;
+                    let rh = r.h.max(64) as u32;
+                    if !self.instance_panes.contains_key(inst_id) {
+                        let border_transform = self.id_gen.next_transform_id();
+                        let border_content = self.id_gen.next_content_id();
+                        let transform = self.id_gen.next_transform_id();
+                        self.flatland.create_transform(&border_transform)?;
+                        self.flatland.create_filled_rect(&border_content)?;
+                        self.flatland.set_content(&border_transform, &border_content)?;
+                        self.flatland.create_transform(&transform)?;
+                        self.instance_panes.insert(
+                            inst_id.to_string(),
+                            InstancePaneSurface {
+                                border_transform,
+                                border_content,
+                                transform,
+                                surface: None,
+                                attached: false,
+                            },
                         );
-                        let _ = self.flatland.set_translation(
-                            &bs.viewport_transform,
-                            &fmath::Vec_ { x: slot.x, y: slot.y },
-                        );
-                        let _ = self.flatland.add_child(
-                            &self.ui_root_transform,
-                            &bs.viewport_transform,
-                        );
-                        bs.attached = true;
+                    }
+                    let need_alloc = self
+                        .instance_panes
+                        .get(inst_id)
+                        .and_then(|p| p.surface.as_ref())
+                        .map(|s| s.width != rw || s.height != rh)
+                        .unwrap_or(true);
+                    if need_alloc {
+                        let cid = self.id_gen.next_content_id();
+                        let surf = painter::CpuSurface::new(
+                            &format!("hirsel-ui-{inst_id}"),
+                            rw,
+                            rh,
+                            &self.flatland,
+                            cid,
+                            fland::BlendMode::Src,
+                        )
+                        .await?;
+                        if let Some(p) = self.instance_panes.get_mut(inst_id) {
+                            self.flatland.set_content(&p.transform, &surf.content_id)?;
+                            if let Some(old) = p.surface.replace(surf) {
+                                old.release(&self.flatland);
+                            }
+                        }
+                    }
+                    let is_focused = plan.focused == inst_id
+                        || self.focused_instance.as_deref() == Some(inst_id);
+                    let mut pane_surfaces: Vec<flatland_ui::SurfaceSlot> = Vec::new();
+                    let rect_lr = instances::LayoutRect {
+                        x: r.x as i32,
+                        y: r.y as i32,
+                        w: rw as i32,
+                        h: rh as i32,
+                    };
+                    if let Some(p) = self.instance_panes.get(inst_id)
+                        && let Some(ref surf) = p.surface
+                    {
+                        let mut out_opt = None;
+                        surf.paint_with(|c| {
+                            out_opt = Some(flatland_ui::paint_instance_pane(
+                                c,
+                                rect_lr,
+                                &inst,
+                                &self.instances,
+                                is_focused,
+                                &theme,
+                            ));
+                        });
+                        if let Some(out) = out_opt {
+                            new_hitboxes.extend(out.hitboxes);
+                            pane_surfaces.extend(out.surfaces);
+                        }
+                        let col = if is_focused {
+                            painter::rgba_to_f(pal.cobalt)
+                        } else {
+                            painter::rgba_to_f(pal.line_strong)
+                        };
+                        Self::place_border_and_inner(
+                            &self.flatland,
+                            &p.border_transform,
+                            &p.border_content,
+                            &p.transform,
+                            &r,
+                            col,
+                            is_floating,
+                        )?;
+                        Self::push_unique_transform(bucket, p.border_transform);
+                        Self::push_unique_transform(bucket, p.transform);
+                    }
+                    if let Some(p) = self.instance_panes.get_mut(inst_id) {
+                        p.attached = true;
+                    }
+                    // Attach embedded browser surfaces inside the SAME layer bucket as their host pane!
+                    for slot in pane_surfaces {
+                        if slot.kind == "browser" && slot.w >= 64 && slot.h >= 64 {
+                            if self
+                                .ensure_browser_surface(
+                                    &slot.surface_id,
+                                    &slot.url,
+                                    slot.w as u32,
+                                    slot.h as u32,
+                                )
+                                .await
+                                .unwrap_or(false)
+                                && let Some(bs) = self.browser_surfaces.get_mut(&slot.surface_id)
+                            {
+                                let _ = self.flatland.set_viewport_properties(
+                                    &bs.viewport_content,
+                                    &fland::ViewportProperties {
+                                        logical_size: Some(fmath::SizeU {
+                                            width: slot.w as u32,
+                                            height: slot.h as u32,
+                                        }),
+                                        ..Default::default()
+                                    },
+                                );
+                                let _ = self.flatland.set_translation(
+                                    &bs.viewport_transform,
+                                    &fmath::Vec_ { x: slot.x, y: slot.y },
+                                );
+                                Self::push_unique_transform(bucket, bs.viewport_transform);
+                                bs.attached = true;
+                            }
+                        }
                     }
                 }
             }
         }
-        self.browser_surfaces.retain(|k, _| active_surface_ids.contains(k));
         self.ui_hitboxes = new_hitboxes;
 
-        // Layer 4: Compositor-owned Top Trust Bar (above all viewports)
-        self.flatland.add_child(&self.ui_root_transform, &self.top_bar_transform)?;
+        // Column Tab Bars (`plan.tab_bars`) into `layer_tab_bars` (only when not using legacy custom `wm` override)
+        if custom_wm_layout.is_none() {
+            for tb in &plan.tab_bars {
+                let tw = tb.w.max(64) as u32;
+                let th = tb.h.max(20) as u32;
+                if !self.tab_bar_surfaces.contains_key(&tb.col) {
+                    let transform = self.id_gen.next_transform_id();
+                    self.flatland.create_transform(&transform)?;
+                    self.tab_bar_surfaces.insert(
+                        tb.col,
+                        TabBarSurface { transform, surface: None },
+                    );
+                }
+                let need_alloc = self
+                    .tab_bar_surfaces
+                    .get(&tb.col)
+                    .and_then(|s| s.surface.as_ref())
+                    .map(|s| s.width != tw || s.height != th)
+                    .unwrap_or(true);
+                if need_alloc {
+                    let cid = self.id_gen.next_content_id();
+                    let surf = painter::CpuSurface::new(
+                        &format!("hirsel-tab-bar-{}", tb.col),
+                        tw,
+                        th,
+                        &self.flatland,
+                        cid,
+                        fland::BlendMode::Src,
+                    )
+                    .await?;
+                    if let Some(tbs) = self.tab_bar_surfaces.get_mut(&tb.col) {
+                        self.flatland.set_content(&tbs.transform, &surf.content_id)?;
+                        if let Some(old) = tbs.surface.replace(surf) {
+                            old.release(&self.flatland);
+                        }
+                    }
+                }
+                if let Some(tbs) = self.tab_bar_surfaces.get(&tb.col) {
+                    if let Some(ref surf) = tbs.surface {
+                        surf.paint_with(|c| painter::paint_tab_bar(c, tb, &theme));
+                    }
+                    self.flatland.set_translation(
+                        &tbs.transform,
+                        &fmath::Vec_ { x: tb.x as i32, y: tb.y as i32 },
+                    )?;
+                    self.flatland.set_hit_regions(
+                        &tbs.transform,
+                        &[fland::HitRegion {
+                            region: fmath::RectF {
+                                x: 0.0,
+                                y: 0.0,
+                                width: tw as f32,
+                                height: th as f32,
+                            },
+                            hit_test: fland::HitTestInteraction::Default,
+                        }],
+                    )?;
+                    Self::push_unique_transform(&mut tab_bar_children, tbs.transform);
+                }
+            }
+        }
+
+        // Top Bar into `layer_chrome`
+        chrome_children.push(self.top_bar_transform);
         self.top_bar_attached = true;
 
-        // Layer 4b: macOS-style System Menu dropdown (anchored under top-left `hirsel` pill)
-        if self.sys_menu_open && plan.layout.ceremony.is_none() {
+        // macOS-style System Menu dropdown into `layer_popup`
+        if self.sys_menu_open {
             if self.sys_menu_surface.is_none() {
                 let cid = self.id_gen.next_content_id();
                 let surf = painter::CpuSurface::new(
@@ -2058,61 +2583,43 @@ impl HirselShell {
                 &self.sys_menu_transform,
                 &fmath::Vec_ { x: painter::SYS_MENU_X, y: painter::SYS_MENU_Y },
             )?;
-            // Intercept pointer hit-testing over child viewports (e.g. Chromium Figments)
-            // while the System Menu dropdown is open, so menu item clicks and outside-click
-            // dismissals go to `hirsel_shell` instead of falling through to the web canvas.
             self.flatland.set_infinite_hit_region(
                 &self.sys_menu_transform,
                 fland::HitTestInteraction::Default,
             )?;
-            self.flatland.add_child(&self.ui_root_transform, &self.sys_menu_transform)?;
+            popup_children.push(self.sys_menu_transform);
             self.sys_menu_attached = true;
+        } else {
+            let _ = self.flatland.set_hit_regions(&self.sys_menu_transform, &[]);
+            self.sys_menu_attached = false;
         }
 
-        // Layer 5 (TOPMOST): Protected Approval Ceremony / SAS Lockdown overlay (rounded SrcOver card!)
-        if let Some(ref cr) = plan.layout.ceremony {
-            let cw = cr.w.max(240) as u32;
-            let ch = cr.h.max(160) as u32;
-            let need_alloc = self
-                .ceremony_surface
-                .as_ref()
-                .map(|s| s.width != cw || s.height != ch)
-                .unwrap_or(true);
-            if need_alloc {
-                let cid = self.id_gen.next_content_id();
-                let surf = painter::CpuSurface::new(
-                    "hirsel-ceremony",
-                    cw,
-                    ch,
-                    &self.flatland,
-                    cid,
-                    fland::BlendMode::SrcOver,
-                )
-                .await?;
-                self.flatland.set_content(&self.ceremony_transform, &surf.content_id)?;
-                self.ceremony_surface = Some(surf);
-            }
-            if let Some(ref surf) = self.ceremony_surface {
-                let host = SAS_HOSTS[self.sas_host_idx % SAS_HOSTS.len()];
-                let slen = self.sas_secret_input.len();
-                let stxt = self.sas_status.clone();
-                surf.paint_with(|c| painter::paint_ceremony_card(c, &plan, host, slen, &stxt));
-            }
+        // Translucent outline drag-resize preview into `layer_drag_preview`
+        if let wm_input::PointerOp::ResizeFloating { cur_x, cur_y, cur_w, cur_h, .. } =
+            self.pointer_op
+        {
+            let mut fill = painter::rgba_to_f(pal.cobalt);
+            fill.alpha = 0.24;
             self.flatland.set_solid_fill(
-                &self.dim_content,
-                &rgba_f(0.04, 0.03, 0.02, 0.58),
-                &fmath::SizeU { width: sw, height: sh.saturating_sub(TOP_BAR_H) },
+                &self.drag_preview_content,
+                &fill,
+                &fmath::SizeU { width: cur_w.max(64) as u32, height: cur_h.max(64) as u32 },
             )?;
-            self.flatland
-                .set_translation(&self.dim_transform, &fmath::Vec_ { x: 0, y: TOP_BAR_H as i32 })?;
             self.flatland.set_translation(
-                &self.ceremony_transform,
-                &fmath::Vec_ { x: cr.x as i32, y: cr.y as i32 },
+                &self.drag_preview_transform,
+                &fmath::Vec_ { x: cur_x.max(0), y: cur_y.max(TOP_BAR_H as i32) },
             )?;
-            self.flatland.add_child(&self.ui_root_transform, &self.dim_transform)?;
-            self.flatland.add_child(&self.ui_root_transform, &self.ceremony_transform)?;
-            self.ceremony_attached = true;
+            drag_children.push(self.drag_preview_transform);
         }
+
+        // Atomic Z-order bucket commits via `ReplaceChildren`
+        self.flatland.replace_children(&self.layer_tiled, &tiled_children)?;
+        self.flatland.replace_children(&self.layer_tab_bars, &tab_bar_children)?;
+        self.flatland.replace_children(&self.layer_floating, &floating_children)?;
+        self.flatland.replace_children(&self.layer_fullscreen, &fullscreen_children)?;
+        self.flatland.replace_children(&self.layer_chrome, &chrome_children)?;
+        self.flatland.replace_children(&self.layer_popup, &popup_children)?;
+        self.flatland.replace_children(&self.layer_drag_preview, &drag_children)?;
 
         // Enforce focus strictly according to pure-Hirsel hirsel-wm!
         self.apply_focus(&plan);
@@ -2127,28 +2634,55 @@ impl HirselShell {
     }
 
     fn apply_focus(&self, plan: &ScenePlan) {
-        let target_ref: Option<&fviews::ViewRef> = match plan.focused.as_str() {
-            "trusted_chrome" | "vm_dev" | "activity" => Some(&self.root_view_ref),
-            "figments" => self
-                .figments_web
-                .as_ref()
-                .and_then(|w| w.view_ref.as_ref())
-                .or(Some(&self.root_view_ref)),
-            "web_untrusted" => self
-                .untrusted_web
-                .as_ref()
-                .and_then(|w| w.view_ref.as_ref())
-                .or(Some(&self.root_view_ref)),
-            _ => Some(&self.root_view_ref),
+        let locked = plan.sas || plan.outbox.status == "staged";
+        let child_ref: Option<&fviews::ViewRef> = if locked {
+            None
+        } else {
+            match plan.focused.as_str() {
+                "trusted_chrome" | "vm_dev" | "activity" | "" => None,
+                "figments" => self.figments_web.as_ref().and_then(|w| w.view_ref.as_ref()),
+                "web_untrusted" => self.untrusted_web.as_ref().and_then(|w| w.view_ref.as_ref()),
+                other => {
+                    let prefix = format!("{other}::");
+                    self.browser_surfaces
+                        .iter()
+                        .find(|(k, bs)| bs.attached && (k.as_str() == other || k.starts_with(&prefix)))
+                        .and_then(|(_, bs)| bs.view_ref.as_ref())
+                }
+            }
         };
-        if let Some(vr) = target_ref {
+
+        if let Some(vr) = child_ref {
             if let Ok(dup) = vr.reference.duplicate_handle(zx::Rights::SAME_RIGHTS) {
-                let fut = self.view_focuser.request_focus(fviews::ViewRef { reference: dup });
+                let fut = self.view_focuser.set_auto_focus(fviews::FocuserSetAutoFocusRequest {
+                    view_ref: Some(fviews::ViewRef { reference: dup }),
+                    ..Default::default()
+                });
                 fasync::Task::local(async move {
                     let _ = fut.await;
                 })
                 .detach();
             }
+            if let Ok(dup2) = vr.reference.duplicate_handle(zx::Rights::SAME_RIGHTS) {
+                let fut = self.view_focuser.request_focus(fviews::ViewRef { reference: dup2 });
+                fasync::Task::local(async move {
+                    let _ = fut.await;
+                })
+                .detach();
+            }
+        } else {
+            // Clear auto-focus BEFORE reclaiming root focus so Scenic never fights us!
+            let clear_fut =
+                self.view_focuser.set_auto_focus(fviews::FocuserSetAutoFocusRequest::default());
+            let focuser = self.view_focuser.clone();
+            let root_dup = self.root_view_ref.reference.duplicate_handle(zx::Rights::SAME_RIGHTS).ok();
+            fasync::Task::local(async move {
+                let _ = clear_fut.await;
+                if let Some(dup) = root_dup {
+                    let _ = focuser.request_focus(fviews::ViewRef { reference: dup }).await;
+                }
+            })
+            .detach();
         }
     }
 
@@ -2179,27 +2713,20 @@ impl HirselShell {
                 process: &self_proc,
             },
             ProcessHandleRef {
-                name: "hirsel-wm",
-                role: "Pure-Hirsel Window Manager & Policy",
+                name: "hirsel-places",
+                role: "Pure-Hirsel Core Places (wm + board + agent)",
                 tier: "place",
                 restartable: false,
-                process: self.wm.process(),
-            },
-            ProcessHandleRef {
-                name: "hirsel-board",
-                role: "Pure-Hirsel Spatial Board State",
-                tier: "place",
-                restartable: true,
-                process: self.board.process(),
+                process: self.places.process(),
             },
         ];
-        if let Some(ref a) = self.agent {
+        if let Some(ref ac) = self.assets_client {
             refs.push(ProcessHandleRef {
-                name: "hirsel-agent",
-                role: "Pure-Hirsel Autonomous Agent",
+                name: "hirsel-assets",
+                role: "Pure-Hirsel std.http + std.assets Server",
                 tier: "place",
                 restartable: true,
-                process: a.process(),
+                process: ac.process(),
             });
         }
         if let Some(ref j) = self.js_client {
@@ -2255,10 +2782,8 @@ impl HirselShell {
     async fn restart_place(&mut self, name: &str) -> Result<serde_json::Value> {
         let new_koid = match name {
             "hirsel-board" => {
-                let fresh = BoardClient::spawn().await?;
-                let k = fresh.process().koid().map(|x| x.raw_koid()).unwrap_or(0);
-                self.board = fresh;
-                k
+                let _ = self.places.board_reset().await?;
+                self.places.process().koid().map(|x| x.raw_koid()).unwrap_or(0)
             }
             "vm-codex" | "vm-claude" | "vm-antigravity" => {
                 let _ = self.acp_bus.control("vm_stop", name).await;
@@ -2267,9 +2792,13 @@ impl HirselShell {
                 v["vm_koid"].as_u64().unwrap_or(0)
             }
             "hirsel-agent" => {
-                let fresh = AgentClient::spawn().await?;
+                let _ = self.places.agent_reset().await?;
+                self.places.process().koid().map(|x| x.raw_koid()).unwrap_or(0)
+            }
+            "hirsel-assets" => {
+                let fresh = AssetsClient::spawn().await?;
                 let k = fresh.process().koid().map(|x| x.raw_koid()).unwrap_or(0);
-                self.agent = Some(fresh);
+                self.assets_client = Some(fresh);
                 k
             }
             "hirsel-js" => {
@@ -2287,7 +2816,7 @@ impl HirselShell {
                 self.eval_client = Some(fresh);
                 k
             }
-            "hirsel_shell" | "hirsel-wm" => {
+            "hirsel_shell" | "hirsel-wm" | "hirsel-places" => {
                 return Err(anyhow::anyhow!(
                     "`{name}` is a critical trusted compositor/WM process and cannot be killed from Activity Manager"
                 ));
@@ -2327,14 +2856,14 @@ impl HirselShell {
 
     fn build_tree_and_stdin(&self) -> (serde_json::Value, String) {
         let inp = script::TreeInputs {
-            plan: &self.wm.latest,
+            plan: &self.places.wm_latest,
             phys_w: self.phys_w,
             phys_h: self.phys_h,
             ui_scale_pct: self.settings.ui_scale_pct,
             active_theme: &self.active_theme,
             activity: &self.activity.latest,
             shell: &self.shell_state,
-            board: &self.board.latest,
+            board: &self.places.board_latest,
             app_registry: &self.app_registry,
             ink_count: self.ink_strokes.len(),
             audit_log: &self.audit_log,
@@ -2346,7 +2875,7 @@ impl HirselShell {
             acp_json: self.acp_cache.clone(),
         };
         let mut tree = script::build_os_tree(&inp);
-        if self.wm.latest.capture_allowed {
+        if self.places.wm_latest.capture_allowed {
             if let Some(obj) = tree.as_object_mut() {
                 obj.insert("instances".to_string(), self.instances.to_json_list());
                 obj.insert("wm".to_string(), self.wm_status_json());
@@ -2367,7 +2896,7 @@ impl HirselShell {
             let lw = ((self.phys_w as f32) / scale).round().max(480.0) as u32;
             let lh = ((self.phys_h as f32) / scale).round().max(360.0) as u32;
             let _ = self.flatland.set_scale(&self.ui_root_transform, &fmath::VecF { x: scale, y: scale });
-            if self.wm.send(&format!("RESIZE {lw} {lh}")).await.is_ok() {
+            if self.places.send_wm(&format!("RESIZE {lw} {lh}")).await.is_ok() {
                 let _ = self.apply_scene().await;
             }
         }
@@ -2383,10 +2912,10 @@ impl HirselShell {
         }
         self.active_theme = theme.to_string();
         let want_daylight = matches!(theme, "paper" | "folio" | "gallery");
-        if (want_daylight && self.wm.latest.room != "daylight")
-            || (!want_daylight && self.wm.latest.room == "daylight")
+        if (want_daylight && self.places.wm_latest.room != "daylight")
+            || (!want_daylight && self.places.wm_latest.room == "daylight")
         {
-            let _ = self.wm.send("TOGGLE_ROOM").await;
+            let _ = self.places.send_wm("TOGGLE_ROOM").await;
         }
         self.persist_state();
         let _ = self.apply_scene().await;
@@ -2397,18 +2926,18 @@ impl HirselShell {
         let norm = app.trim().to_ascii_lowercase();
         let (toggle_cmd, is_open, domain) = match norm.as_str() {
             "shell" | "vm_dev" | "vm-dev" | "terminal" => {
-                ("TOGGLE_DEV", self.wm.latest.layout.vm_dev.is_some(), "vm_dev")
+                ("TOGGLE_DEV", self.places.wm_latest.layout.vm_dev.is_some(), "vm_dev")
             }
             "activity" | "tasks" | "monitor" => {
-                ("TOGGLE_ACTIVITY", self.wm.latest.layout.activity.is_some(), "activity")
+                ("TOGGLE_ACTIVITY", self.places.wm_latest.layout.activity.is_some(), "activity")
             }
             "web" | "web_untrusted" | "browser" => {
-                ("TOGGLE_WEB", self.wm.latest.layout.web.is_some(), "web_untrusted")
+                ("TOGGLE_WEB", self.places.wm_latest.layout.web.is_some(), "web_untrusted")
             }
             "figments" | "canvas" => {
-                let _ = self.wm.send("FOCUS figments").await;
+                let _ = self.places.send_wm("FOCUS figments").await;
                 let _ = self.apply_scene().await;
-                return serde_json::json!({ "ok": true, "app": "figments", "focused": self.wm.latest.focused });
+                return serde_json::json!({ "ok": true, "app": "figments", "focused": self.places.wm_latest.focused });
             }
             "settings" => {
                 self.settings.settings_open_seq = self.settings.settings_open_seq.wrapping_add(1);
@@ -2426,20 +2955,20 @@ impl HirselShell {
             _ => false,
         };
         if should_toggle {
-            let _ = self.wm.send(toggle_cmd).await;
-            if domain == "activity" && self.wm.latest.layout.activity.is_some() {
+            let _ = self.places.send_wm(toggle_cmd).await;
+            if domain == "activity" && self.places.wm_latest.layout.activity.is_some() {
                 let _ = self.collect_activity().await;
             }
         }
         if mode == "open" || mode == "focus" {
-            let _ = self.wm.send(&format!("FOCUS {domain}")).await;
+            let _ = self.places.send_wm(&format!("FOCUS {domain}")).await;
         }
         let _ = self.apply_scene().await;
         serde_json::json!({
             "ok": true,
             "app": norm,
             "mode": mode,
-            "focused": self.wm.latest.focused,
+            "focused": self.places.wm_latest.focused,
         })
     }
 
@@ -2449,7 +2978,7 @@ impl HirselShell {
             for col in 0..4u64 {
                 let x = 24 + col * 288;
                 let y = 420 + row * 120;
-                let overlaps = self.board.latest.cards.iter().any(|c| {
+                let overlaps = self.places.board_latest.cards.iter().any(|c| {
                     let ax2 = x + w + pad;
                     let ay2 = y + h + pad;
                     let bx2 = c.x + c.w + pad;
@@ -2461,7 +2990,7 @@ impl HirselShell {
                 }
             }
         }
-        let n = self.board.latest.cards.len() as u64;
+        let n = self.places.board_latest.cards.len() as u64;
         (24 + (n % 4) * 288, 420 + (n / 4) * 120)
     }
 
@@ -2470,7 +2999,7 @@ impl HirselShell {
         ops: &[serde_json::Value],
         source_app: Option<&str>,
     ) -> Vec<serde_json::Value> {
-        let locked = !self.wm.latest.capture_allowed;
+        let locked = !self.places.wm_latest.capture_allowed;
         let mut results = Vec::new();
         let mut scene_needed = false;
         let mut mutated = false;
@@ -2521,8 +3050,8 @@ impl HirselShell {
                     };
                     // Reuse existing card (preserving dragged position!) if an applet with the same id or title exists.
                     let existing = self
-                        .board
-                        .latest
+                        .places
+                        .board_latest
                         .cards
                         .iter()
                         .find(|c| c.id == default_id || (c.kind == "applet" && c.title == title))
@@ -2534,7 +3063,7 @@ impl HirselShell {
                             (default_id, nx, ny, 268, 98)
                         }
                     };
-                    let res = self.board.put_card(&card_id, "applet", tone, cx, cy, cw, ch, title, body).await;
+                    let res = self.places.board_put_card(&card_id, "applet", tone, cx, cy, cw, ch, title, body).await;
                     results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "card_id": card_id, "x": cx, "y": cy }));
                 }
                 "wm_open" => {
@@ -2562,8 +3091,8 @@ impl HirselShell {
                     let label = op_val["label"].as_str().unwrap_or("").to_ascii_lowercase();
                     let pills = script::top_bar_left_pills();
                     if let Some(p) = pills.iter().find(|p| p.label.to_ascii_lowercase().contains(&label) || p.id.contains(&label)) {
-                        let _ = self.wm.send(p.action).await;
-                        if p.id == "pill-activity" && self.wm.latest.layout.activity.is_some() {
+                        let _ = self.places.send_wm(p.action).await;
+                        if p.id == "pill-activity" && self.places.wm_latest.layout.activity.is_some() {
                             let _ = self.collect_activity().await;
                         }
                         scene_needed = true;
@@ -2625,23 +3154,23 @@ impl HirselShell {
                     let title = op_val["title"].as_str().unwrap_or("Hirsel Card");
                     let body = op_val["body"].as_str().unwrap_or("");
                     let tone = op_val["tone"].as_str().unwrap_or("cobalt");
-                    let id = format!("hirsel-{}", self.board.latest.cards.len() + 1);
+                    let id = format!("hirsel-{}", self.places.board_latest.cards.len() + 1);
                     let (nx, ny) = self.find_free_card_slot(248, 98);
-                    let res = self.board.put_card(&id, "note", tone, nx, ny, 248, 98, title, body).await;
+                    let res = self.places.board_put_card(&id, "note", tone, nx, ny, 248, 98, title, body).await;
                     results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "id": id }));
                 }
                 "delete_card" => {
                     mutated = true;
                     let id = op_val["id"].as_str().unwrap_or("");
-                    let res = self.board.delete_card(id).await;
+                    let res = self.places.board_delete_card(id).await;
                     results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "id": id }));
                 }
                 "set_zoom" => {
                     mutated = true;
                     let pct = op_val["pct"].as_u64().unwrap_or(100).clamp(50, 200);
-                    let cx = self.board.latest.camera.cx;
-                    let cy = self.board.latest.camera.cy;
-                    let res = self.board.set_camera(cx, cy, pct).await;
+                    let cx = self.places.board_latest.camera.cx;
+                    let cy = self.places.board_latest.camera.cy;
+                    let res = self.places.board_set_camera(cx, cy, pct).await;
                     results.push(serde_json::json!({ "op": op, "ok": res.is_ok(), "zoom_pct": pct }));
                 }
                 "set_scale" => {
@@ -2698,15 +3227,12 @@ impl HirselShell {
                     };
                     let new_origin = extract_origin(&url);
                     let origin_changed = new_origin != self.untrusted_origin || self.untrusted_web.is_none();
-                    if self.wm.latest.layout.web.is_none() {
-                        let _ = self.wm.send("TOGGLE_WEB").await;
+                    if self.places.wm_latest.layout.web.is_none() {
+                        let _ = self.places.send_wm("TOGGLE_WEB").await;
                     }
                     if origin_changed {
-                        if let Some(ref mut old_web) = self.untrusted_web.take() {
-                            if old_web.attached {
-                                let _ = self.flatland.remove_child(&self.ui_root_transform, &old_web.border_transform);
-                                let _ = self.flatland.remove_child(&self.ui_root_transform, &old_web.viewport_transform);
-                            }
+                        if let Some(old_web) = self.untrusted_web.take() {
+                            self.release_web_viewport(old_web);
                         }
                         self.untrusted_origin = new_origin.clone();
                         let _ = self.launch_web_context("web_untrusted", &url).await;
@@ -2773,9 +3299,9 @@ impl HirselShell {
                         .or_else(|| v["hint"].as_str())
                         .or_else(|| v["error"].as_str())
                         .unwrap_or("no response");
-                    let id = format!("ai-{}", self.board.latest.cards.len() + 1);
+                    let id = format!("ai-{}", self.places.board_latest.cards.len() + 1);
                     let (nx, ny) = self.find_free_card_slot(268, 110);
-                    let _ = self.board.put_card(&id, "applet", "violet", nx, ny, 268, 110, title, body).await;
+                    let _ = self.places.board_put_card(&id, "applet", "violet", nx, ny, 268, 110, title, body).await;
                     results.push(serde_json::json!({ "op": op, "ok": v["ok"], "id": id, "provider": v["provider"] }));
                 }
                 "acp_boot" => {
@@ -2930,7 +3456,7 @@ impl HirselShell {
     }
 
     async fn update_live_app(&mut self, name: &str, new_source: String, note: &str) -> serde_json::Value {
-        if !self.wm.latest.capture_allowed {
+        if !self.places.wm_latest.capture_allowed {
             return serde_json::json!({
                 "ok": false,
                 "error": "live code updates are blocked during F6 SAS / Ceremony lockdown",
@@ -2972,7 +3498,7 @@ impl HirselShell {
     }
 
     async fn rollback_live_app(&mut self, name: &str) -> serde_json::Value {
-        if !self.wm.latest.capture_allowed {
+        if !self.places.wm_latest.capture_allowed {
             return serde_json::json!({ "ok": false, "error": "blocked during SAS lockdown" });
         }
         match self.app_registry.rollback(name) {
@@ -3020,7 +3546,7 @@ impl HirselShell {
             "resources/list" => Ok(serde_json::json!({ "resources": acp_bridge::mcp_resources_schema() })),
             "resources/read" => {
                 let uri = params["uri"].as_str().unwrap_or("");
-                if !self.wm.latest.capture_allowed {
+                if !self.places.wm_latest.capture_allowed {
                     Err((-32003, "REDACTED_SAS_LOCKED: capture locked during F6 SAS / Ceremony".into()))
                 } else {
                     let payload = match uri {
@@ -3056,8 +3582,8 @@ impl HirselShell {
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| serde_json::json!({}));
-                let locked = !self.wm.latest.capture_allowed;
-                let revoked = !self.wm.latest.agent_conn;
+                let locked = !self.places.wm_latest.capture_allowed;
+                let revoked = !self.places.wm_latest.agent_conn;
                 if revoked {
                     Err((-32003, "CARETAKER_REVOKED: F8 kill switch active".into()))
                 } else if locked {
@@ -3077,8 +3603,8 @@ impl HirselShell {
                     } else if is_mutation && approval_mode == "supervised" && name != "os_eval_hirsel" {
                         let summary = format!("MCP_{name}");
                         let _ = self
-                            .wm
-                            .send(&format!("STAGE {} 42 0 hirsel-os {summary}", self.next_effect_id))
+                            .places
+                            .send_wm(&format!("STAGE {} 42 0 hirsel-os {summary}", self.next_effect_id))
                             .await;
                         self.next_effect_id += 1;
                         let _ = self.apply_scene().await;
@@ -3141,7 +3667,7 @@ impl HirselShell {
                                     serde_json::json!({ "ok": true, "ui_scale_pct": self.settings.ui_scale_pct })
                                 } else {
                                     let cmd = args["cmd"].as_str().unwrap_or("");
-                                    match self.wm.send(cmd).await {
+                                    match self.places.send_wm(cmd).await {
                                         Ok(st) => {
                                             let _ = self.apply_scene().await;
                                             serde_json::to_value(&st).unwrap_or_default()
@@ -3296,7 +3822,7 @@ impl HirselShell {
     }
 
     async fn compile_hirsel_unit(&mut self, name: &str, source: &str) -> serde_json::Value {
-        if !self.wm.latest.capture_allowed {
+        if !self.places.wm_latest.capture_allowed {
             return serde_json::json!({ "ok": false, "error": "blocked during SAS lockdown" });
         }
         let name = name.trim();
@@ -3329,6 +3855,7 @@ impl HirselShell {
                         });
                     }
                     self.wm_last_good_source = source.to_string();
+                    self.wm_custom_active = source.trim() != instances::BUILTIN_WM_HIRSEL.trim();
                 }
 
                 let rec = self.repl.record_compiled_unit(
@@ -3475,9 +4002,20 @@ impl HirselShell {
         args: &str,
         target: instances::RenderTarget,
     ) -> serde_json::Value {
+        self.spawn_instance_with_opts(unit, args, target, false, None).await
+    }
+
+    async fn spawn_instance_with_opts(
+        &mut self,
+        unit: &str,
+        args: &str,
+        target: instances::RenderTarget,
+        floating: bool,
+        ws_opt: Option<u64>,
+    ) -> serde_json::Value {
         let unit = unit.trim();
         if unit.is_empty() {
-            return serde_json::json!({ "ok": false, "error": "usage: spawn <unit> [args...] [--in flatland|figments]" });
+            return serde_json::json!({ "ok": false, "error": "usage: spawn <unit> [args...] [--in flatland|figments] [--float] [--ws 1..4]" });
         }
         if !self.repl.units.contains_key(unit) {
             return serde_json::json!({
@@ -3485,10 +4023,60 @@ impl HirselShell {
                 "error": format!("unit `{unit}` not compiled (run `units` to list available units)")
             });
         }
+        if target == instances::RenderTarget::Figments && unit == "browser" {
+            return serde_json::json!({
+                "ok": false,
+                "error": "browser-surface units cannot dock inside Figments DOM; spawn in `--in flatland` (optionally `--float`)"
+            });
+        }
         let id = self.instances.spawn(unit, args, target);
-        self.audit_log.push(format!("instance SPAWN {id} (unit={unit}, target={})", target.as_str()));
+        let ws = ws_opt.unwrap_or(self.places.wm_latest.active_ws).clamp(1, 4);
+        if let Some(inst) = self.instances.get_mut(&id) {
+            inst.wm_floating = floating;
+            inst.workspace = ws;
+        }
+        let _ = self.instances.save();
+        self.audit_log.push(format!(
+            "instance SPAWN {id} (unit={unit}, target={}, float={floating}, ws={ws})",
+            target.as_str()
+        ));
         let res = self.dispatch_instance_event(&id, "init", "", "").await;
+        // Enforce surface isolation even for custom user units that emit `ui.surface(...)`
+        if target == instances::RenderTarget::Figments
+            && self
+                .instances
+                .get(&id)
+                .and_then(|i| i.ui_tree.as_ref())
+                .map(instances::ui_tree_contains_surface)
+                .unwrap_or(false)
+        {
+            let _ = self.instances.close(&id);
+            return serde_json::json!({
+                "ok": false,
+                "error": "units containing embedded browser surfaces must run in native Flatland, not Figments DOM"
+            });
+        }
         if target == instances::RenderTarget::Flatland {
+            let placement = if floating { "floating" } else { "tiled" };
+            let domain = if unit == "browser" { "browser_pane" } else { "native_unit" };
+            let (ix, iy, iw, ih) = self
+                .instances
+                .get(&id)
+                .map(|i| (i.x.max(0), i.y.max(TOP_BAR_H as i32), i.w.max(360), i.h.max(260)))
+                .unwrap_or((120, 96, 460, 320));
+            let _ = self.places.send_wm2(&["WIN_ADD", &id, domain, placement]).await;
+            if ws != self.places.wm_latest.active_ws {
+                let ws_s = ws.to_string();
+                let _ = self.places.send_wm2(&["WS_MOVE", &ws_s, &id]).await;
+            }
+            if floating {
+                let (xs, ys, ws_px, hs_px) =
+                    (ix.to_string(), iy.to_string(), iw.to_string(), ih.to_string());
+                let _ = self
+                    .places
+                    .send_wm2(&["FLOAT_SET", &id, &xs, &ys, &ws_px, &hs_px])
+                    .await;
+            }
             self.focused_instance = Some(id.clone());
             let _ = self.apply_scene().await;
         }
@@ -3559,11 +4147,48 @@ impl HirselShell {
         id: &str,
         target: instances::RenderTarget,
     ) -> serde_json::Value {
+        let Some(existing) = self.instances.get(id).cloned() else {
+            return serde_json::json!({ "ok": false, "error": format!("instance `{id}` not found") });
+        };
+        if target == instances::RenderTarget::Figments {
+            let has_surface = existing.unit == "browser"
+                || existing
+                    .ui_tree
+                    .as_ref()
+                    .map(instances::ui_tree_contains_surface)
+                    .unwrap_or(false);
+            if has_surface {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("cannot dock `{id}` into Figments DOM: browser-surface units must remain in native Flatland")
+                });
+            }
+        }
         if !self.instances.move_target(id, target) {
             return serde_json::json!({ "ok": false, "error": format!("instance `{id}` not found") });
         }
-        if target == instances::RenderTarget::Figments && self.focused_instance.as_deref() == Some(id) {
-            self.focused_instance = None;
+        if target == instances::RenderTarget::Figments {
+            if self.focused_instance.as_deref() == Some(id) {
+                self.focused_instance = None;
+            }
+            let _ = self.places.send_wm2(&["WIN_REMOVE", id]).await;
+            self.destroy_instance_resources(id);
+        } else {
+            // Pop-out from Figments canvas -> floating native Flatland window on the active workspace!
+            let ws = self.places.wm_latest.active_ws.clamp(1, 4);
+            let domain = if existing.unit == "browser" { "browser_pane" } else { "native_unit" };
+            if let Some(inst) = self.instances.get_mut(id) {
+                inst.wm_floating = true;
+                inst.workspace = ws;
+            }
+            let _ = self.instances.save();
+            let ix = existing.x.max(40).to_string();
+            let iy = existing.y.max(TOP_BAR_H as i32 + 24).to_string();
+            let iw = existing.w.max(380).to_string();
+            let ih = existing.h.max(280).to_string();
+            let _ = self.places.send_wm2(&["WIN_ADD", id, domain, "floating"]).await;
+            let _ = self.places.send_wm2(&["FLOAT_SET", id, &ix, &iy, &iw, &ih]).await;
+            self.focused_instance = Some(id.to_string());
         }
         self.audit_log.push(format!("instance MOVE {id} -> {}", target.as_str()));
         let res = self.dispatch_instance_event(id, "renderer_changed", "", target.as_str()).await;
@@ -3578,6 +4203,11 @@ impl HirselShell {
         if self.focused_instance.as_deref() == Some(id) {
             self.focused_instance = None;
         }
+        if self.pointer_op.target_win_id() == Some(id) {
+            self.pointer_op = wm_input::PointerOp::Default;
+        }
+        let _ = self.places.send_wm2(&["WIN_REMOVE", id]).await;
+        self.destroy_instance_resources(id);
         self.audit_log.push(format!("instance CLOSE {id} (unit={})", removed.unit));
         let _ = self.apply_scene().await;
         serde_json::json!({ "ok": true, "closed": id, "unit": removed.unit })
@@ -3585,31 +4215,221 @@ impl HirselShell {
 
     fn wm_status_json(&self) -> serde_json::Value {
         let wm_rec = self.repl.units.get("wm");
-        let panes: Vec<serde_json::Value> = self
-            .wm_last_layout
-            .as_ref()
-            .map(|l| {
-                l.panes
-                    .iter()
-                    .map(|(id, r)| serde_json::json!({ "id": id, "x": r.x, "y": r.y, "w": r.w, "h": r.h }))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let plan = &self.places.wm_latest;
+        let panes: Vec<serde_json::Value> = if self.wm_custom_active {
+            self.wm_last_layout
+                .as_ref()
+                .map(|l| {
+                    l.panes
+                        .iter()
+                        .map(|(id, r)| serde_json::json!({ "id": id, "x": r.x, "y": r.y, "w": r.w, "h": r.h }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let flatland_ids = self.instances.flatland_ids();
+            flatland_ids
+                .iter()
+                .map(|id| {
+                    if let Some(pw) = plan.windows.iter().find(|w| w.id == *id) {
+                        serde_json::json!({
+                            "id": pw.id,
+                            "ws": pw.ws,
+                            "placement": pw.placement,
+                            "layer": pw.layer,
+                            "visible": pw.visible,
+                            "x": pw.x,
+                            "y": pw.y,
+                            "w": pw.w,
+                            "h": pw.h,
+                        })
+                    } else {
+                        serde_json::json!({ "id": id, "visible": false, "x": 0, "y": 0, "w": 0, "h": 0 })
+                    }
+                })
+                .collect()
+        };
         serde_json::json!({
             "unit": "wm",
             "source_path": "/data/units/wm.hirsel",
             "rev": wm_rec.map(|r| r.rev).unwrap_or(0),
             "functions": wm_rec.map(|r| r.functions).unwrap_or(0),
+            "custom_wm_active": self.wm_custom_active,
             "top_badge": self.wm_last_layout.as_ref().map(|l| l.top_badge.as_str()).unwrap_or("wm@hirsel"),
-            "screen": format!("{}x{}", self.wm.latest.w, self.wm.latest.h),
-            "split_x_pct": self.wm.latest.split_x_pct,
-            "split_y_pct": self.wm.latest.split_y_pct,
-            "focused": self.focused_instance.as_deref().unwrap_or(&self.wm.latest.focused),
-            "sas": self.wm.latest.sas,
-            "capture_allowed": self.wm.latest.capture_allowed,
+            "screen": format!("{}x{}", plan.w, plan.h),
+            "active_ws": plan.active_ws,
+            "fullscreen": plan.fullscreen,
+            "scratchpad_count": plan.scratchpad_count,
+            "scratchpad_visible": plan.scratchpad_visible,
+            "split_x_pct": plan.split_x_pct,
+            "split_y_pct": plan.split_y_pct,
+            "focused": plan.focused,
+            "sas": plan.sas,
+            "capture_allowed": plan.capture_allowed,
+            "workspaces": plan.workspaces,
+            "windows": plan.windows,
+            "tab_bars": plan.tab_bars,
             "flatland_panes": panes,
-            "hint": "Inspect via `source wm`, edit live via `:paste wm` (protected by non-brickable invariant guard)",
+            "hint": "Commands: wm [nodes|workspaces|ws <1..4>|move-ws <1..4>|focus <dir|id>|swap <dir|master>|col <left|right|tabbed|ratio N>|float [id]|fullscreen [id]|scratch [send|toggle]|preset <studio|two_col|three_col|monocle|reset>|split <left|right|up|down|reset>]",
         })
+    }
+
+    async fn exec_wm_subcommand(&mut self, args: &[String]) -> (bool, serde_json::Value) {
+        if args.is_empty() {
+            return (true, self.wm_status_json());
+        }
+        let sub = args[0].to_ascii_lowercase();
+        let a1 = args.get(1).map(|s| s.as_str()).unwrap_or("");
+        let a2 = args.get(2).map(|s| s.as_str()).unwrap_or("");
+        match sub.as_str() {
+            "status" | "info" => (true, self.wm_status_json()),
+            "nodes" | "windows" | "ls" => (
+                true,
+                serde_json::to_value(&self.places.wm_latest.windows).unwrap_or_default(),
+            ),
+            "workspaces" => (
+                true,
+                serde_json::to_value(&self.places.wm_latest.workspaces).unwrap_or_default(),
+            ),
+            "ws" | "workspace" => {
+                if a1.is_empty() {
+                    return (
+                        true,
+                        serde_json::to_value(&self.places.wm_latest.workspaces).unwrap_or_default(),
+                    );
+                }
+                self.dispatch_wm_shell_cmd(&format!("WS_SWITCH {a1}")).await
+            }
+            "move-ws" | "move_ws" => {
+                if a1.is_empty() {
+                    return (false, serde_json::json!({ "error": "usage: wm move-ws <1..4> [id]" }));
+                }
+                let cmd = if a2.is_empty() {
+                    format!("WS_MOVE {a1}")
+                } else {
+                    format!("WS_MOVE {a1} {a2}")
+                };
+                self.dispatch_wm_shell_cmd(&cmd).await
+            }
+            "focus" => match a1.to_ascii_lowercase().as_str() {
+                "left" | "right" | "up" | "down" | "prev" | "next" => {
+                    self.dispatch_wm_shell_cmd(&format!("FOCUS_DIR {}", a1.to_ascii_lowercase())).await
+                }
+                "layer" | "float" | "tiled" => {
+                    self.dispatch_wm_shell_cmd("FOCUS_LAYER_TOGGLE").await
+                }
+                "" => (false, serde_json::json!({ "error": "usage: wm focus <left|right|up|down|prev|next|layer|id>" })),
+                _ => self.dispatch_wm_shell_cmd(&format!("FOCUS {a1}")).await,
+            },
+            "swap" => match a1.to_ascii_lowercase().as_str() {
+                "master" | "main" => self.dispatch_wm_shell_cmd("SWAP_MASTER").await,
+                "left" | "right" | "up" | "down" => {
+                    self.dispatch_wm_shell_cmd(&format!("SWAP_DIR {}", a1.to_ascii_lowercase())).await
+                }
+                _ => (false, serde_json::json!({ "error": "usage: wm swap <left|right|up|down|master>" })),
+            },
+            "col" | "column" => match a1.to_ascii_lowercase().as_str() {
+                "left" | "right" => {
+                    self.dispatch_wm_shell_cmd(&format!("MOVE_COL {}", a1.to_ascii_lowercase())).await
+                }
+                "tabbed" | "stack" | "toggle" => {
+                    self.dispatch_wm_shell_cmd("TOGGLE_COL_TABBED").await
+                }
+                "ratio" => {
+                    let col = if args.len() >= 4 { a2 } else { "0" };
+                    let pct = if args.len() >= 4 { args[3].as_str() } else { a2 };
+                    if pct.is_empty() {
+                        return (false, serde_json::json!({ "error": "usage: wm col ratio [col] <pct>" }));
+                    }
+                    self.dispatch_wm_shell_cmd(&format!("COL_RATIO {col} {pct}")).await
+                }
+                _ => (false, serde_json::json!({ "error": "usage: wm col <left|right|tabbed|ratio [col] <pct>>" })),
+            },
+            "float" => {
+                let cmd = if a1.is_empty() {
+                    "TOGGLE_FLOAT".to_string()
+                } else {
+                    format!("TOGGLE_FLOAT {a1}")
+                };
+                self.dispatch_wm_shell_cmd(&cmd).await
+            }
+            "float-set" | "float_set" => {
+                if args.len() < 6 {
+                    return (false, serde_json::json!({ "error": "usage: wm float-set <id> <x> <y> <w> <h>" }));
+                }
+                let cmd = format!("FLOAT_SET {} {} {} {} {}", args[1], args[2], args[3], args[4], args[5]);
+                self.dispatch_wm_shell_cmd(&cmd).await
+            }
+            "fullscreen" | "fs" => {
+                let cmd = if a1.is_empty() {
+                    "TOGGLE_FULLSCREEN".to_string()
+                } else {
+                    format!("TOGGLE_FULLSCREEN {a1}")
+                };
+                self.dispatch_wm_shell_cmd(&cmd).await
+            }
+            "scratch" | "scratchpad" => match a1.to_ascii_lowercase().as_str() {
+                "" | "toggle" => self.dispatch_wm_shell_cmd("SCRATCHPAD_TOGGLE").await,
+                "send" => {
+                    let cmd = if a2.is_empty() {
+                        "SCRATCHPAD_SEND".to_string()
+                    } else {
+                        format!("SCRATCHPAD_SEND {a2}")
+                    };
+                    self.dispatch_wm_shell_cmd(&cmd).await
+                }
+                _ => (false, serde_json::json!({ "error": "usage: wm scratch [toggle|send [id]]" })),
+            },
+            "preset" | "layout" => {
+                if a1.is_empty() {
+                    return (false, serde_json::json!({ "error": "usage: wm preset <studio|two_col|three_col|monocle|reset>" }));
+                }
+                self.dispatch_wm_shell_cmd(&format!("LAYOUT_PRESET {}", a1.to_ascii_lowercase())).await
+            }
+            "tab" => match a1.to_ascii_lowercase().as_str() {
+                "next" => self.dispatch_wm_shell_cmd("TAB_NEXT").await,
+                "prev" => self.dispatch_wm_shell_cmd("TAB_PREV").await,
+                _ if !a1.is_empty() && !a2.is_empty() => {
+                    self.dispatch_wm_shell_cmd(&format!("SELECT_TAB {a1} {a2}")).await
+                }
+                _ => (false, serde_json::json!({ "error": "usage: wm tab <next|prev|<col> <idx>>" })),
+            },
+            "split" => match a1.to_ascii_lowercase().as_str() {
+                "left" => self.dispatch_wm_shell_cmd("SPLIT_X_LEFT").await,
+                "right" => self.dispatch_wm_shell_cmd("SPLIT_X_RIGHT").await,
+                "up" => self.dispatch_wm_shell_cmd("SPLIT_Y_UP").await,
+                "down" => self.dispatch_wm_shell_cmd("SPLIT_Y_DOWN").await,
+                "reset" => self.dispatch_wm_shell_cmd("SPLIT_RESET").await,
+                _ => (false, serde_json::json!({ "error": "usage: wm split <left|right|up|down|reset>" })),
+            },
+            other => (
+                false,
+                serde_json::json!({ "error": format!("unknown wm subcommand `{other}`") }),
+            ),
+        }
+    }
+
+    async fn dispatch_wm_shell_cmd(&mut self, cmd: &str) -> (bool, serde_json::Value) {
+        match self.places.send_wm(cmd).await {
+            Ok(plan) => {
+                self.sync_focused_instance_from_plan(&plan);
+                let _ = self.apply_scene().await;
+                if let Some(ref err) = plan.error {
+                    (false, serde_json::json!({ "ok": false, "error": err }))
+                } else {
+                    (true, self.wm_status_json())
+                }
+            }
+            Err(e) => (false, serde_json::json!({ "ok": false, "error": format!("{e:#}") })),
+        }
+    }
+
+    fn sync_focused_instance_from_plan(&mut self, plan: &ScenePlan) {
+        if self.instances.get(&plan.focused).is_some() {
+            self.focused_instance = Some(plan.focused.clone());
+        } else {
+            self.focused_instance = None;
+        }
     }
 
     async fn eval_repl_line(&mut self, raw_line: &str) -> serde_json::Value {
@@ -3829,7 +4649,7 @@ impl HirselShell {
         raw: &str,
         cols_override: Option<usize>,
     ) -> ShellExecResponse {
-        if let Some(ref r) = self.wm.latest.layout.vm_dev {
+        if let Some(ref r) = self.places.wm_latest.layout.vm_dev {
             let gui_cols = painter::shell_cols_for_width(r.w.max(64) as u32);
             self.shell_state.reflow_for_cols(gui_cols);
         }
@@ -4021,7 +4841,7 @@ impl HirselShell {
                     "dns_secondary": self.settings.dns_secondary,
                     "wifi_enabled": self.settings.wifi_enabled,
                     "wifi_ssid": self.settings.wifi_ssid,
-                    "egress_active": self.wm.latest.agent_conn,
+                    "egress_active": self.places.wm_latest.agent_conn,
                     "tls_roots": eg.as_ref().and_then(|v| v["tls_roots"].as_u64()).unwrap_or(0),
                 })
             }
@@ -4031,7 +4851,7 @@ impl HirselShell {
                         ok = false;
                         serde_json::json!({ "error": format!("unknown room `{r}` (darkroom|paper|folio|gallery|blueprint|conservatory)") })
                     } else {
-                        serde_json::json!({ "active": self.active_theme, "room": self.wm.latest.room })
+                        serde_json::json!({ "active": self.active_theme, "room": self.places.wm_latest.room })
                     }
                 } else {
                     serde_json::json!({
@@ -4047,11 +4867,11 @@ impl HirselShell {
                 serde_json::json!({
                     "ui_scale_pct": self.settings.ui_scale_pct,
                     "phys": format!("{}x{}", self.phys_w, self.phys_h),
-                    "logical": format!("{}x{}", self.wm.latest.w, self.wm.latest.h),
+                    "logical": format!("{}x{}", self.places.wm_latest.w, self.places.wm_latest.h),
                 })
             }
             ShellBuiltin::Board => {
-                serde_json::to_value(&self.board.latest.cards).unwrap_or_default()
+                serde_json::to_value(&self.places.board_latest.cards).unwrap_or_default()
             }
             ShellBuiltin::Tree => {
                 let _ = self.collect_activity().await;
@@ -4317,10 +5137,12 @@ impl HirselShell {
                 ok = v["ok"].as_bool().unwrap_or(false);
                 v
             }
-            ShellBuiltin::Spawn { unit, args, target } => {
+            ShellBuiltin::Spawn { unit, args, target, floating, workspace } => {
                 match instances::RenderTarget::parse(&target) {
                     Some(rt) => {
-                        let v = self.spawn_instance(&unit, &args, rt).await;
+                        let v = self
+                            .spawn_instance_with_opts(&unit, &args, rt, floating, workspace)
+                            .await;
                         ok = v["ok"].as_bool().unwrap_or(false);
                         v
                     }
@@ -4363,7 +5185,11 @@ impl HirselShell {
                 ok = v["ok"].as_bool().unwrap_or(false);
                 v
             }
-            ShellBuiltin::Wm => self.wm_status_json(),
+            ShellBuiltin::Wm { args } => {
+                let (wm_ok, v) = self.exec_wm_subcommand(&args).await;
+                ok = wm_ok;
+                v
+            }
             ShellBuiltin::Devices { mode } => match hw::collect_device_tree().await {
                 Ok(nodes) => match mode.as_str() {
                     "pci" => hw::pci_rows(&nodes),
@@ -4630,59 +5456,66 @@ impl HirselShell {
         match msg {
             ShellMsg::WmCommand { cmd, reply } => {
                 let trimmed = cmd.trim();
-                if trimmed == "DENY" && self.sys_menu_open && self.wm.latest.outbox.status != "staged" {
+                let effective_cmd: String = if trimmed == "CLOSE_OR_DENY" {
+                    if self.places.wm_latest.outbox.status == "staged" {
+                        "DENY".to_string()
+                    } else if self.places.wm_latest.sas {
+                        "CLOSE_SAS".to_string()
+                    } else if self.sys_menu_open {
+                        self.sys_menu_open = false;
+                        let _ = self.apply_scene().await;
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Ok(self.places.wm_latest.clone()));
+                        }
+                        return;
+                    } else {
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Ok(self.places.wm_latest.clone()));
+                        }
+                        return;
+                    }
+                } else if trimmed == "DENY"
+                    && self.sys_menu_open
+                    && self.places.wm_latest.outbox.status != "staged"
+                {
                     self.sys_menu_open = false;
                     let _ = self.apply_scene().await;
                     if let Some(tx) = reply {
-                        let _ = tx.send(Ok(self.wm.latest.clone()));
+                        let _ = tx.send(Ok(self.places.wm_latest.clone()));
                     }
                     return;
-                }
-                if trimmed == "TOGGLE_FULLSCREEN" {
-                    let target = self.focused_instance.clone().or_else(|| {
-                        match self.wm.latest.focused.as_str() {
-                            "vm_dev" | "activity" | "web_untrusted" => {
-                                Some(self.wm.latest.focused.clone())
-                            }
-                            _ => None,
-                        }
-                    });
-                    if let Some(t) = target {
-                        if self.fullscreen_window.as_deref() == Some(t.as_str()) {
-                            self.fullscreen_window = None;
-                        } else {
-                            self.fullscreen_window = Some(t);
-                        }
-                    } else {
-                        self.fullscreen_window = None;
-                    }
-                    if let Err(e) = self.apply_scene().await {
-                        error!("apply_scene error: {e:?}");
-                    }
-                    if let Some(tx) = reply {
-                        let _ = tx.send(Ok(self.wm.latest.clone()));
-                    }
-                    return;
-                }
-                if trimmed == "FOCUS figments"
-                    || trimmed == "SPLIT_RESET"
-                    || trimmed == "TOGGLE_DEV"
-                    || trimmed == "TOGGLE_ACTIVITY"
-                    || trimmed == "TOGGLE_WEB"
+                } else if trimmed == "DENY"
+                    && self.places.wm_latest.sas
+                    && self.places.wm_latest.outbox.status != "staged"
                 {
-                    self.fullscreen_window = None;
-                }
-                let is_toggle_room = trimmed == "TOGGLE_ROOM";
-                let res = self.wm.send(&cmd).await;
+                    "CLOSE_SAS".to_string()
+                } else {
+                    trimmed.to_string()
+                };
+
+                let was_staged = self.places.wm_latest.outbox.status == "staged";
+                let is_toggle_room = effective_cmd == "TOGGLE_ROOM";
+                let res = self.places.send_wm(&effective_cmd).await;
                 if let Ok(ref st) = res {
+                    let locked = st.sas || st.outbox.status == "staged";
+                    self.input_locked_flag.store(locked, Ordering::Release);
+                    if st.outbox.status == "staged" && !was_staged {
+                        self.ceremony_presented_at = Some(std::time::Instant::now());
+                    } else if st.outbox.status != "staged" {
+                        self.ceremony_presented_at = None;
+                    }
+                    if locked {
+                        self.pointer_op = wm_input::PointerOp::Default;
+                    }
+                    self.sync_focused_instance_from_plan(st);
                     self.agent_conn_flag.store(st.agent_conn, Ordering::Relaxed);
                     let _ = self
                         .acp_bus
                         .control(if st.capture_allowed { "sas_unlock" } else { "sas_lock" }, "")
                         .await;
-                    if cmd.trim() == "REVOKE" {
+                    if effective_cmd == "REVOKE" {
                         let _ = self.acp_bus.control("kill_all", "").await;
-                    } else if cmd.trim() == "RESTORE" {
+                    } else if effective_cmd == "RESTORE" {
                         let _ = self.acp_bus.control("restore", "").await;
                     }
                     if is_toggle_room {
@@ -4712,10 +5545,10 @@ impl HirselShell {
                 if valid {
                     self.active_theme = theme;
                     let want_daylight = matches!(self.active_theme.as_str(), "paper" | "folio" | "gallery");
-                    if (want_daylight && self.wm.latest.room != "daylight")
-                        || (!want_daylight && self.wm.latest.room == "daylight")
+                    if (want_daylight && self.places.wm_latest.room != "daylight")
+                        || (!want_daylight && self.places.wm_latest.room == "daylight")
                     {
-                        let _ = self.wm.send("TOGGLE_ROOM").await;
+                        let _ = self.places.send_wm("TOGGLE_ROOM").await;
                     }
                     self.persist_state();
                     let _ = self.apply_scene().await;
@@ -4778,7 +5611,7 @@ impl HirselShell {
                     let lw = ((self.phys_w as f32) / scale).round().max(480.0) as u32;
                     let lh = ((self.phys_h as f32) / scale).round().max(360.0) as u32;
                     let _ = self.flatland.set_scale(&self.ui_root_transform, &fmath::VecF { x: scale, y: scale });
-                    if self.wm.send(&format!("RESIZE {lw} {lh}")).await.is_ok() {
+                    if self.places.send_wm(&format!("RESIZE {lw} {lh}")).await.is_ok() {
                         let _ = self.apply_scene().await;
                     }
                 }
@@ -4788,13 +5621,13 @@ impl HirselShell {
                 self.settings.settings_open_seq = self.settings.settings_open_seq.wrapping_add(1);
             }
             ShellMsg::GetState { reply } => {
-                let _ = reply.send(self.wm.latest.clone());
+                let _ = reply.send(self.places.wm_latest.clone());
             }
             ShellMsg::GetAudit { reply } => {
                 let _ = reply.send(self.audit_log.clone());
             }
             ShellMsg::GetBoard { reply } => {
-                let _ = reply.send(self.board.latest.clone());
+                let _ = reply.send(self.places.board_latest.clone());
             }
             ShellMsg::GetInk { reply } => {
                 let _ = reply.send(self.ink_strokes.clone());
@@ -4903,23 +5736,23 @@ impl HirselShell {
                         let id = payload["id"].as_str().unwrap_or("");
                         let x = payload["x"].as_u64().unwrap_or(24);
                         let y = payload["y"].as_u64().unwrap_or(24);
-                        self.board.move_card(id, x, y).await
+                        self.places.board_move_card(id, x, y).await
                     }
                     "delete" => {
                         let id = payload["id"].as_str().unwrap_or("");
-                        self.board.delete_card(id).await
+                        self.places.board_delete_card(id).await
                     }
                     "link" => {
                         let from = payload["from"].as_str().unwrap_or("");
                         let to = payload["to"].as_str().unwrap_or("");
                         let label = payload["label"].as_str().unwrap_or("link");
-                        self.board.link_cards(from, to, label).await
+                        self.places.board_link_cards(from, to, label).await
                     }
                     "camera" => {
                         let cx = payload["cx"].as_u64().unwrap_or(0);
                         let cy = payload["cy"].as_u64().unwrap_or(0);
                         let zoom = payload["zoom_pct"].as_u64().unwrap_or(100);
-                        self.board.set_camera(cx, cy, zoom).await
+                        self.places.board_set_camera(cx, cy, zoom).await
                     }
                     _ => {
                         let id = payload["id"].as_str().unwrap_or("card-1");
@@ -4931,7 +5764,7 @@ impl HirselShell {
                         let y = payload["y"].as_u64().unwrap_or(300);
                         let w = payload["w"].as_u64().unwrap_or(248);
                         let h = payload["h"].as_u64().unwrap_or(98);
-                        self.board.put_card(id, kind, tone, x, y, w, h, title, body).await
+                        self.places.board_put_card(id, kind, tone, x, y, w, h, title, body).await
                     }
                 };
                 let _ = reply.send(res);
@@ -4945,10 +5778,7 @@ impl HirselShell {
                     let llm_opt = try_live_llm_plan(&self.egress, &goal).await;
                     let llm_mode = llm_opt.as_ref().map(|(m, _)| m.as_str()).unwrap_or("deterministic_offline").to_string();
 
-                    let Some(ref mut agent) = self.agent else {
-                        return Err(anyhow::anyhow!("hirsel-agent not running"));
-                    };
-                    let step1 = agent.send(&format!("GOAL\t{}", goal.replace(['\t', '\n'], " "))).await?;
+                    let step1 = self.places.send_agent(&format!("GOAL\t{}", goal.replace(['\t', '\n'], " "))).await?;
                     trace.push(step1.clone());
 
                     // Step 1: Run js_eval in zero-ambient hirsel-js
@@ -4959,7 +5789,7 @@ impl HirselShell {
                     } else {
                         "js_unavailable".to_string()
                     };
-                    let step2 = self.agent.as_mut().unwrap().send(&format!("JS_OK\t{js_out}")).await?;
+                    let step2 = self.places.send_agent(&format!("JS_OK\t{js_out}")).await?;
                     trace.push(step2.clone());
 
                     // Step 2: Run vm_exec inside real Tier-2 Linux 6.1.102 AMD-SVM MicroVM
@@ -4968,7 +5798,7 @@ impl HirselShell {
                         Ok(r) => r.stdout.replace('\n', " "),
                         Err(e) => format!("vm_err:{e}"),
                     };
-                    let step3 = self.agent.as_mut().unwrap().send(&format!("VM_OK\t{vm_out}")).await?;
+                    let step3 = self.places.send_agent(&format!("VM_OK\t{vm_out}")).await?;
                     trace.push(step3.clone());
 
                     // Step 3: Publish verified Agent Report card onto pure-Hirsel hirsel-board (Fxfs persisted!)
@@ -4978,11 +5808,11 @@ impl HirselShell {
                     let ctone = card_tool["tone"].as_str().unwrap_or("iris");
                     let ctitle = card_tool["title"].as_str().unwrap_or("Agent Report");
                     let cbody = card_tool["body"].as_str().unwrap_or("done");
-                    let _ = self.board.put_card(cid, ckind, ctone, 304, 300, 248, 98, ctitle, cbody).await?;
-                    let _ = self.board.link_cards("wm", cid, "agent").await;
-                    let _ = self.board.link_cards("vmdev", cid, "inspected").await;
+                    let _ = self.places.board_put_card(cid, ckind, ctone, 304, 300, 248, 98, ctitle, cbody).await?;
+                    let _ = self.places.board_link_cards("wm", cid, "agent").await;
+                    let _ = self.places.board_link_cards("vmdev", cid, "inspected").await;
 
-                    let step4 = self.agent.as_mut().unwrap().send("CARD_OK").await?;
+                    let step4 = self.places.send_agent("CARD_OK").await?;
                     trace.push(step4.clone());
 
                     // Step 4: Stage agent's proposed external mutation into Protected Outbox Ceremony!
@@ -5002,7 +5832,7 @@ impl HirselShell {
                     for b in eff.host.bytes().chain(eff.path.bytes()) {
                         digest = digest.wrapping_mul(33) ^ (b as u64);
                     }
-                    let wm_st = self.wm.send(&format!("STAGE {id} {digest} {cost} {} {summary}", eff.host)).await?;
+                    let wm_st = self.places.send_wm(&format!("STAGE {id} {digest} {cost} {} {summary}", eff.host)).await?;
                     if wm_st.outbox.status == "staged" {
                         self.pending_effect = Some(eff);
                     }
@@ -5028,16 +5858,13 @@ impl HirselShell {
                 let new_origin = extract_origin(&url);
                 let origin_changed = new_origin != self.untrusted_origin || self.untrusted_web.is_none();
                 let res: Result<serde_json::Value> = async {
-                    if !self.wm.latest.layout.web.is_some() {
-                        let _ = self.wm.send("TOGGLE_WEB").await?;
+                    if !self.places.wm_latest.layout.web.is_some() {
+                        let _ = self.places.send_wm("TOGGLE_WEB").await?;
                     }
                     if origin_changed {
-                        // Detach old untrusted viewport cleanly before spawning fresh OS-isolated Context
-                        if let Some(ref mut old_web) = self.untrusted_web.take() {
-                            if old_web.attached {
-                                let _ = self.flatland.remove_child(&self.ui_root_transform, &old_web.border_transform);
-                                let _ = self.flatland.remove_child(&self.ui_root_transform, &old_web.viewport_transform);
-                            }
+                        // Release old untrusted viewport cleanly before spawning fresh OS-isolated Context
+                        if let Some(old_web) = self.untrusted_web.take() {
+                            self.release_web_viewport(old_web);
                         }
                         self.untrusted_origin = new_origin.clone();
                         self.launch_web_context("web_untrusted", &url).await?;
@@ -5121,16 +5948,19 @@ impl HirselShell {
                 if tag == 0 {
                     tag = 1;
                 }
-                self.clipboards.insert(domain.clone(), text);
-                let res = self.wm.send(&format!("CLIP_COPY {domain} {tag}")).await;
-                if res.is_ok() {
+                // Authorize via pure-Hirsel `hirsel-wm` BEFORE writing clipboard bytes!
+                let res = self.places.send_wm(&format!("CLIP_COPY {domain} {tag}")).await;
+                if let Ok(ref plan) = res {
+                    if plan.capture_allowed {
+                        self.clipboards.insert(domain.clone(), text);
+                    }
                     let _ = self.apply_scene().await;
                 }
                 let _ = reply.send(res);
             }
             ShellMsg::PowerboxPaste { from, to, reply } => {
-                let prev_transfers = self.wm.latest.powerbox_transfers;
-                let res = self.wm.send(&format!("POWERBOX_PASTE {from} {to}")).await;
+                let prev_transfers = self.places.wm_latest.powerbox_transfers;
+                let res = self.places.send_wm(&format!("POWERBOX_PASTE {from} {to}")).await;
                 match res {
                     Ok(plan) => {
                         let authorized = plan.powerbox_transfers > prev_transfers;
@@ -5182,10 +6012,13 @@ impl HirselShell {
                     "STAGE {id} {digest} {cost_micros} {} {}",
                     effect.host, safe_summary
                 );
-                let res = self.wm.send(&cmd).await;
+                let res = self.places.send_wm(&cmd).await;
                 if let Ok(ref st) = res {
                     if st.outbox.status == "staged" {
                         self.pending_effect = Some(effect);
+                        self.ceremony_presented_at = Some(std::time::Instant::now());
+                        self.input_locked_flag.store(true, Ordering::Release);
+                        self.pointer_op = wm_input::PointerOp::Default;
                     }
                     let _ = self.apply_scene().await;
                 }
@@ -5194,9 +6027,9 @@ impl HirselShell {
                 }
             }
             ShellMsg::ApprovePending { reply } => {
-                let outbox = self.wm.latest.outbox.clone();
+                let outbox = self.places.wm_latest.outbox.clone();
                 let cmd = format!("APPROVE {} {}", outbox.id, outbox.digest);
-                let res = self.wm.send(&cmd).await;
+                let res = self.places.send_wm(&cmd).await;
                 match res {
                     Ok(plan) => {
                         let mut exec_info = serde_json::json!(null);
@@ -5220,9 +6053,7 @@ impl HirselShell {
                                             outbox.id, eff.method, eff.host, eff.port, eff.path, http_status
                                         );
                                         self.audit_log.push(entry);
-                                        if let Some(ref mut ag) = self.agent {
-                                            let _ = ag.send("CEREMONY_OK\t1").await;
-                                        }
+                                        let _ = self.places.send_agent("CEREMONY_OK\t1").await;
                                         exec_info = serde_json::json!({
                                             "executed": true,
                                             "gateway": "egress_gw.cm",
@@ -5299,19 +6130,24 @@ impl HirselShell {
                 let scale = (self.settings.ui_scale_pct as f32) / 100.0;
                 let x = x / scale;
                 let y = y / scale;
-                let plan = self.wm.latest.clone();
-                // 1. If ceremony is active, handle clicks inside Approve / Deny buttons ONLY!
+                let plan = self.places.wm_latest.clone();
+                // 1. If ceremony or SAS is active, handle clicks inside the modal buttons ONLY!
                 if let Some(ref cr) = plan.layout.ceremony {
                     let rx = x - cr.x as f32;
                     let ry = y - cr.y as f32;
                     let by = (cr.h as f32) - 62.0;
                     if ry >= by && ry <= by + 40.0 {
-                        if rx >= 18.0 && rx <= 258.0 {
-                            let _ = self.tx.unbounded_send(ShellMsg::ApprovePending { reply: None });
+                        if rx >= 18.0 && rx <= 262.0 {
+                            if plan.outbox.status == "staged" {
+                                let _ = self.tx.unbounded_send(ShellMsg::ApprovePending { reply: None });
+                            } else {
+                                let _ = self.tx.unbounded_send(ShellMsg::DevKeyEnter);
+                            }
                             return;
-                        } else if rx >= 276.0 && rx <= 516.0 {
+                        } else if rx >= 276.0 && rx <= 542.0 {
+                            let cmd = if plan.outbox.status == "staged" { "DENY" } else { "CLOSE_SAS" };
                             let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
-                                cmd: "DENY".into(),
+                                cmd: cmd.into(),
                                 reply: None,
                             });
                             return;
@@ -5360,12 +6196,11 @@ impl HirselShell {
                     if x >= 10.0 && x < 88.0 && y < TOP_BAR_H as f32 {
                         return;
                     }
-                    // If user clicked outside the top bar, just dismiss the menu cleanly
                     if y >= TOP_BAR_H as f32 {
                         return;
                     }
                 }
-                // 2. Floating Top Bar capsule pill clicks (y < TOP_BAR_H) — single source of truth from script.rs!
+                // 2. Floating Top Bar capsule pill clicks (y < TOP_BAR_H)
                 if y < TOP_BAR_H as f32 {
                     if x >= 10.0 && x < 88.0 {
                         self.sys_menu_open = !self.sys_menu_open;
@@ -5384,6 +6219,13 @@ impl HirselShell {
                             return;
                         }
                     }
+                    if let Some(ws_num) = painter::top_bar_ws_hit(x, y) {
+                        let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                            cmd: format!("WS_SWITCH {ws_num}"),
+                            reply: None,
+                        });
+                        return;
+                    }
                     if x >= (plan.w as f32) - 62.0 {
                         let _ = self.tx.unbounded_send(ShellMsg::ToggleSettingsUi);
                     } else if x >= (plan.w as f32) - 180.0 && x < (plan.w as f32) - 62.0 {
@@ -5395,152 +6237,162 @@ impl HirselShell {
                     }
                     return;
                 }
-                // 2b. Click inside any Flatland `ui@1` instance interactive widget hitbox!
-                if let Some(hb) = self.ui_hitboxes.iter().rev().find(|h| h.contains(x, y)).cloned() {
-                    let id = hb.instance_id.clone();
-                    self.focused_instance = Some(id.clone());
-                    match hb.kind {
-                        flatland_ui::UiHitKind::Button { action } => {
-                            let val = self
-                                .instances
-                                .get(&id)
-                                .and_then(|inst| inst.input_drafts.values().next().cloned())
-                                .unwrap_or_default();
-                            let _ = self.dispatch_instance_event(&id, &action, "", &val).await;
+                // 2a. Column Tab Bar clicks (`plan.tab_bars`) -> SELECT_TAB <col> <idx>
+                for tb in &plan.tab_bars {
+                    if x >= tb.x as f32
+                        && x < (tb.x + tb.w) as f32
+                        && y >= tb.y as f32
+                        && y < (tb.y + tb.h) as f32
+                    {
+                        if let Some(idx) =
+                            painter::tab_bar_hit_index(x - tb.x as f32, tb.w, tb.tabs.len())
+                        {
+                            let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                                cmd: format!("SELECT_TAB {} {}", tb.col, idx),
+                                reply: None,
+                            });
                         }
-                        flatland_ui::UiHitKind::Input { field, action } => {
-                            if let Some(inst) = self.instances.get_mut(&id) {
-                                inst.focused_field = Some(field);
-                                inst.focused_action = Some(action);
-                            }
-                            let _ = self.apply_scene().await;
-                        }
-                        flatland_ui::UiHitKind::Toggle { action, next_checked } => {
-                            let val = if next_checked { "true" } else { "false" };
-                            let _ = self.dispatch_instance_event(&id, &action, "", val).await;
-                        }
-                        flatland_ui::UiHitKind::Slider { action, min, max } => {
-                            let ratio = ((x - hb.x as f32) / (hb.w.max(1) as f32)).clamp(0.0, 1.0);
-                            let v = min + ((max - min) as f32 * ratio).round() as u64;
-                            let _ = self.dispatch_instance_event(&id, &action, "", &v.to_string()).await;
-                        }
-                        flatland_ui::UiHitKind::MoveToFigments => {
-                            let _ = self.move_instance(&id, instances::RenderTarget::Figments).await;
-                        }
-                        flatland_ui::UiHitKind::CloseInstance => {
-                            let _ = self.close_instance(&id).await;
-                        }
+                        return;
                     }
-                    return;
                 }
-                // 2c. Click anywhere inside a Flatland `ui@1` pane focuses it (double-click 26px title bar toggles fullscreen)
-                if let Some(ref wl) = self.wm_last_layout.clone() {
-                    if let Some((pid, r)) = wl.panes.iter().find(|(_, r)| {
-                        x >= r.x as f32
-                            && x < (r.x + r.w) as f32
-                            && y >= r.y as f32
-                            && y < (r.y + r.h) as f32
-                    }) {
-                        self.focused_instance = Some(pid.clone());
-                        if (y - r.y as f32) < 26.0 {
-                            let _ = self.handle_title_click(pid, x, y);
+
+                // 2b. Topmost Floating Windows (outer-edge resize grab, widget clicks, titlebar drag/fullscreen, focus)
+                let mut floating_wins: Vec<places_client::PlacedWinJson> = plan
+                    .windows
+                    .iter()
+                    .filter(|w| w.visible && w.layer == "floating" && w.w > 0 && w.h > 0)
+                    .cloned()
+                    .collect();
+                floating_wins.sort_by_key(|w| std::cmp::Reverse(w.z));
+                for fw in &floating_wins {
+                    let edges = wm_input::hit_floating_resize_edges(
+                        x,
+                        y,
+                        fw.x as f32,
+                        fw.y as f32,
+                        fw.w as f32,
+                        fw.h as f32,
+                    );
+                    if edges.any() {
+                        let _ = self.places.send_wm(&format!("FOCUS {}", fw.id)).await;
+                        self.sync_focused_instance_from_plan(&self.places.wm_latest.clone());
+                        self.pointer_op = wm_input::PointerOp::ResizeFloating {
+                            win_id: fw.id.clone(),
+                            edges,
+                            start_x: x,
+                            start_y: y,
+                            orig_x: fw.x as i32,
+                            orig_y: fw.y as i32,
+                            orig_w: fw.w as i32,
+                            orig_h: fw.h as i32,
+                            cur_x: fw.x as i32,
+                            cur_y: fw.y as i32,
+                            cur_w: fw.w as i32,
+                            cur_h: fw.h as i32,
+                        };
+                        let _ = self.apply_scene().await;
+                        return;
+                    }
+                    if x >= fw.x as f32
+                        && x < (fw.x + fw.w) as f32
+                        && y >= fw.y as f32
+                        && y < (fw.y + fw.h) as f32
+                    {
+                        // Check interactive `ui@1` hitboxes belonging to this floating window first!
+                        if let Some(hb) = self
+                            .ui_hitboxes
+                            .iter()
+                            .rev()
+                            .find(|h| h.instance_id == fw.id && h.contains(x, y))
+                            .cloned()
+                        {
+                            self.handle_ui_hitbox_click(hb, x).await;
+                            return;
+                        }
+                        let title_h = match fw.id.as_str() {
+                            "vm_dev" | "activity" => 32.0,
+                            "web_untrusted" => WEB_BAR_H as f32,
+                            _ => 26.0,
+                        };
+                        let ry = y - fw.y as f32;
+                        let _ = self.places.send_wm(&format!("FOCUS {}", fw.id)).await;
+                        self.sync_focused_instance_from_plan(&self.places.wm_latest.clone());
+                        if ry < title_h {
+                            if self.check_title_double_click(&fw.id, x, y) {
+                                let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                                    cmd: format!("TOGGLE_FULLSCREEN {}", fw.id),
+                                    reply: None,
+                                });
+                            } else {
+                                self.pointer_op = wm_input::PointerOp::MoveFloating {
+                                    win_id: fw.id.clone(),
+                                    start_x: x,
+                                    start_y: y,
+                                    orig_x: fw.x as i32,
+                                    orig_y: fw.y as i32,
+                                    orig_w: fw.w as u32,
+                                    orig_h: fw.h as u32,
+                                    cur_x: fw.x as i32,
+                                    cur_y: fw.y as i32,
+                                    moved: false,
+                                };
+                            }
                         } else {
                             self.last_title_click = None;
+                            if fw.id == "activity" && ry >= 132.0 {
+                                let row_idx = ((ry - 132.0) / 22.0) as usize;
+                                self.activity.select_index(row_idx);
+                            }
                         }
                         let _ = self.apply_scene().await;
                         return;
                     }
                 }
-                // 3. Click inside System Shell (`vm_dev`) pane focuses it for interactive typing
-                //    (double-clicking its 32px title bar toggles fullscreen!)
-                let vm_dev_rect = self
-                    .wm_last_layout
-                    .as_ref()
-                    .and_then(|l| l.vm_dev)
-                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
-                    .or_else(|| plan.layout.vm_dev.clone());
-                if let Some(ref r) = vm_dev_rect {
-                    if x >= r.x as f32
-                        && x <= (r.x + r.w) as f32
-                        && y >= r.y as f32
-                        && y <= (r.y + r.h) as f32
-                    {
-                        self.focused_instance = None;
-                        let toggled_fs = if (y - r.y as f32) < 32.0 {
-                            self.handle_title_click("vm_dev", x, y)
-                        } else {
-                            self.last_title_click = None;
-                            false
-                        };
-                        if toggled_fs {
-                            let _ = self.apply_scene().await;
-                        }
-                        let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "FOCUS vm_dev".into(),
-                            reply: None,
-                        });
-                        return;
-                    }
+
+                // 2c. Click inside any tiled/fullscreen Flatland `ui@1` instance interactive widget hitbox!
+                if let Some(hb) = self.ui_hitboxes.iter().rev().find(|h| h.contains(x, y)).cloned() {
+                    self.handle_ui_hitbox_click(hb, x).await;
+                    return;
                 }
-                // 4. Click inside Activity Manager pane focuses it AND selects the clicked process row!
-                //    (double-clicking its 32px title bar toggles fullscreen!)
-                let act_rect = self
-                    .wm_last_layout
-                    .as_ref()
-                    .and_then(|l| l.activity)
-                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
-                    .or_else(|| plan.layout.activity.clone());
-                if let Some(ref r) = act_rect {
-                    if x >= r.x as f32
-                        && x <= (r.x + r.w) as f32
-                        && y >= r.y as f32
-                        && y <= (r.y + r.h) as f32
+
+                // 3. Click inside any visible tiled/fullscreen window -> focus (+ titlebar double-click fullscreen)
+                let mut normal_wins: Vec<places_client::PlacedWinJson> = plan
+                    .windows
+                    .iter()
+                    .filter(|w| w.visible && w.layer != "floating" && w.w > 0 && w.h > 0)
+                    .cloned()
+                    .collect();
+                normal_wins.sort_by_key(|w| std::cmp::Reverse(w.z));
+                for w in &normal_wins {
+                    if x >= w.x as f32
+                        && x < (w.x + w.w) as f32
+                        && y >= w.y as f32
+                        && y < (w.y + w.h) as f32
                     {
-                        self.focused_instance = None;
-                        let ry = y - r.y as f32;
-                        if ry < 32.0 {
-                            let _ = self.handle_title_click("activity", x, y);
+                        let ry = y - w.y as f32;
+                        let title_h = match w.id.as_str() {
+                            "vm_dev" | "activity" => 32.0,
+                            "web_untrusted" => WEB_BAR_H as f32,
+                            "figments" => 0.0,
+                            _ => 26.0,
+                        };
+                        if title_h > 0.0 && ry < title_h {
+                            if self.check_title_double_click(&w.id, x, y) {
+                                let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
+                                    cmd: format!("TOGGLE_FULLSCREEN {}", w.id),
+                                    reply: None,
+                                });
+                                return;
+                            }
                         } else {
                             self.last_title_click = None;
-                            if ry >= 132.0 {
+                            if w.id == "activity" && ry >= 132.0 {
                                 let row_idx = ((ry - 132.0) / 22.0) as usize;
                                 self.activity.select_index(row_idx);
                             }
                         }
                         let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "FOCUS activity".into(),
-                            reply: None,
-                        });
-                        let _ = self.apply_scene().await;
-                        return;
-                    }
-                }
-                // 5. Click inside Isolated Web #2 (`web_untrusted`) 28px origin/title bar
-                //    focuses it and double-clicking toggles fullscreen!
-                let web_rect = self
-                    .wm_last_layout
-                    .as_ref()
-                    .and_then(|l| l.web)
-                    .map(|r| RectJson { x: r.x as u64, y: r.y as u64, w: r.w as u64, h: r.h as u64 })
-                    .or_else(|| plan.layout.web.clone());
-                if let Some(ref r) = web_rect {
-                    if x >= r.x as f32
-                        && x <= (r.x + r.w) as f32
-                        && y >= r.y as f32
-                        && y <= (r.y + r.h) as f32
-                    {
-                        self.focused_instance = None;
-                        let toggled_fs = if (y - r.y as f32) < WEB_BAR_H as f32 {
-                            self.handle_title_click("web_untrusted", x, y)
-                        } else {
-                            self.last_title_click = None;
-                            false
-                        };
-                        if toggled_fs {
-                            let _ = self.apply_scene().await;
-                        }
-                        let _ = self.tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "FOCUS web_untrusted".into(),
+                            cmd: format!("FOCUS {}", w.id),
                             reply: None,
                         });
                         return;
@@ -5548,15 +6400,77 @@ impl HirselShell {
                 }
                 self.last_title_click = None;
             }
+            ShellMsg::MouseMove { x, y } => {
+                if !self.pointer_op.is_active() {
+                    return;
+                }
+                let plan = &self.places.wm_latest;
+                if plan.sas || plan.outbox.status == "staged" {
+                    self.pointer_op = wm_input::PointerOp::Default;
+                    return;
+                }
+                let scale = (self.settings.ui_scale_pct as f32) / 100.0;
+                let lx = x / scale;
+                let ly = y / scale;
+                self.pointer_op.update_motion(
+                    lx,
+                    ly,
+                    TOP_BAR_H as i32,
+                    plan.w as i32,
+                    plan.h as i32,
+                );
+                let _ = self.apply_scene().await;
+            }
+            ShellMsg::MouseUp { x, y } => {
+                if !self.pointer_op.is_active() {
+                    return;
+                }
+                let scale = (self.settings.ui_scale_pct as f32) / 100.0;
+                let lx = x / scale;
+                let ly = y / scale;
+                let plan = self.places.wm_latest.clone();
+                self.pointer_op.update_motion(
+                    lx,
+                    ly,
+                    TOP_BAR_H as i32,
+                    plan.w as i32,
+                    plan.h as i32,
+                );
+                let op = std::mem::replace(&mut self.pointer_op, wm_input::PointerOp::Default);
+                if !(plan.sas || plan.outbox.status == "staged") {
+                    self.commit_pointer_op(op).await;
+                } else {
+                    let _ = self.apply_scene().await;
+                }
+            }
+            ShellMsg::MouseExit => {
+                if !self.pointer_op.is_active() {
+                    return;
+                }
+                let locked = self.places.wm_latest.sas
+                    || self.places.wm_latest.outbox.status == "staged";
+                let op = std::mem::replace(&mut self.pointer_op, wm_input::PointerOp::Default);
+                if !locked {
+                    // Scenic clears mouse latch before zero-button release over child Chromium views,
+                    // delivering EXITED instead of a release sample — commit the last valid rect cleanly!
+                    self.commit_pointer_op(op).await;
+                } else {
+                    let _ = self.apply_scene().await;
+                }
+            }
             ShellMsg::SasCycleHost => {
-                if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
+                if self.places.wm_latest.sas && self.places.wm_latest.outbox.status != "staged" {
                     self.sas_host_idx = (self.sas_host_idx + 1) % SAS_HOSTS.len();
                     self.sas_status.clear();
                     let _ = self.apply_scene().await;
                 }
             }
             ShellMsg::DevKeyChar(ch) => {
-                if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
+                // Never leak keystrokes into shell or instances while an Approval Ceremony is staged!
+                if self.places.wm_latest.outbox.status == "staged" {
+                    return;
+                }
+                if self.places.wm_latest.sas {
                     if self.sas_secret_input.len() < 128 {
                         self.sas_secret_input.push(ch);
                         let _ = self.apply_scene().await;
@@ -5570,12 +6484,12 @@ impl HirselShell {
                         draft.push(ch);
                         let _ = self.apply_scene().await;
                     }
-                } else if self.wm.latest.focused == "vm_dev" && self.shell_state.input.len() < 160 {
+                } else if self.places.wm_latest.focused == "vm_dev" && self.shell_state.input.len() < 160 {
                     self.shell_state.input.push(ch);
                     if self.dev_attached {
                         let _ = self.apply_scene().await;
                     }
-                } else if self.wm.latest.focused == "activity" {
+                } else if self.places.wm_latest.focused == "activity" {
                     match ch {
                         'r' | 'R' => {
                             let _ = self.collect_activity().await;
@@ -5598,7 +6512,10 @@ impl HirselShell {
                 }
             }
             ShellMsg::DevKeyBackspace => {
-                if self.wm.latest.sas && self.wm.latest.outbox.status != "staged" {
+                if self.places.wm_latest.outbox.status == "staged" {
+                    return;
+                }
+                if self.places.wm_latest.sas {
                     self.sas_secret_input.pop();
                     let _ = self.apply_scene().await;
                 } else if let Some(ref inst_id) = self.focused_instance.clone()
@@ -5609,7 +6526,7 @@ impl HirselShell {
                         draft.pop();
                         let _ = self.apply_scene().await;
                     }
-                } else if self.wm.latest.focused == "vm_dev" {
+                } else if self.places.wm_latest.focused == "vm_dev" {
                     self.shell_state.input.pop();
                     if self.dev_attached {
                         let _ = self.apply_scene().await;
@@ -5617,9 +6534,17 @@ impl HirselShell {
                 }
             }
             ShellMsg::DevKeyEnter => {
-                if self.wm.latest.outbox.status == "staged" {
-                    let _ = self.tx.unbounded_send(ShellMsg::ApprovePending { reply: None });
-                } else if self.wm.latest.sas && !self.sas_secret_input.is_empty() {
+                if self.places.wm_latest.outbox.status == "staged" {
+                    // 750ms arming delay on keyboard Enter so an in-flight Enter keystroke
+                    // cannot accidentally approve a freshly popped Approval Ceremony!
+                    let armed = self
+                        .ceremony_presented_at
+                        .map(|t| t.elapsed() >= std::time::Duration::from_millis(750))
+                        .unwrap_or(true);
+                    if armed {
+                        let _ = self.tx.unbounded_send(ShellMsg::ApprovePending { reply: None });
+                    }
+                } else if self.places.wm_latest.sas && !self.sas_secret_input.is_empty() {
                     let host = SAS_HOSTS[self.sas_host_idx % SAS_HOSTS.len()];
                     let secret = std::mem::take(&mut self.sas_secret_input);
                     match egress_store_secret(&self.egress, host, &secret, true).await {
@@ -5641,18 +6566,18 @@ impl HirselShell {
                     let val = inst.input_drafts.get(&field).cloned().unwrap_or_default();
                     let action = inst.focused_action.as_deref().unwrap_or("submit");
                     let _ = self.dispatch_instance_event(inst_id, action, &field, &val).await;
-                } else if self.wm.latest.focused == "vm_dev" && !self.shell_state.input.trim().is_empty() {
+                } else if self.places.wm_latest.focused == "vm_dev" && !self.shell_state.input.trim().is_empty() {
                     let cmd = std::mem::take(&mut self.shell_state.input);
                     let _ = self.exec_shell_cmd(&cmd).await;
                 }
             }
             ShellMsg::KeyUp => {
-                if self.wm.latest.focused == "vm_dev" {
+                if self.places.wm_latest.focused == "vm_dev" {
                     self.shell_state.history_up();
                     if self.dev_attached {
                         let _ = self.apply_scene().await;
                     }
-                } else if self.wm.latest.focused == "activity" {
+                } else if self.places.wm_latest.focused == "activity" {
                     self.activity.select_delta(-1);
                     if self.activity_attached {
                         let _ = self.apply_scene().await;
@@ -5660,12 +6585,12 @@ impl HirselShell {
                 }
             }
             ShellMsg::KeyDown => {
-                if self.wm.latest.focused == "vm_dev" {
+                if self.places.wm_latest.focused == "vm_dev" {
                     self.shell_state.history_down();
                     if self.dev_attached {
                         let _ = self.apply_scene().await;
                     }
-                } else if self.wm.latest.focused == "activity" {
+                } else if self.places.wm_latest.focused == "activity" {
                     self.activity.select_delta(1);
                     if self.activity_attached {
                         let _ = self.apply_scene().await;
@@ -5677,7 +6602,7 @@ impl HirselShell {
                 let _ = reply.send(snap);
             }
             ShellMsg::ActivityTick => {
-                if self.activity_attached || self.wm.latest.layout.activity.is_some() {
+                if self.activity_attached || self.places.wm_latest.layout.activity.is_some() {
                     let _ = self.collect_activity().await;
                     let _ = self.run_live_app("activity").await;
                     let _ = self.apply_scene().await;
@@ -5736,9 +6661,9 @@ impl HirselShell {
                             "history_len": self.shell_state.history.len(),
                             "last_command": self.shell_state.last_command,
                         }),
-                        "hirsel-wm" => serde_json::to_value(&self.wm.latest).unwrap_or_default(),
-                        "hirsel-board" => serde_json::to_value(&self.board.latest).unwrap_or_default(),
-                        _ => serde_json::json!({ "cards": self.board.latest.cards.len() }),
+                        "hirsel-wm" => serde_json::to_value(&self.places.wm_latest).unwrap_or_default(),
+                        "hirsel-board" => serde_json::to_value(&self.places.board_latest).unwrap_or_default(),
+                        _ => serde_json::json!({ "cards": self.places.board_latest.cards.len() }),
                     };
                     serde_json::json!({
                         "name": rec.name,
@@ -5890,7 +6815,14 @@ impl HirselShell {
                 } else if let Some(ref mut web) = self.untrusted_web {
                     web.view_ref = Some(view_ref);
                 }
-                self.apply_focus(&self.wm.latest);
+                self.apply_focus(&self.places.wm_latest);
+            }
+            ShellMsg::BrowserViewRef { surface_id, view_ref } => {
+                info!("Received Flatland BrowserViewRef for `{surface_id}`");
+                if let Some(bs) = self.browser_surfaces.get_mut(&surface_id) {
+                    bs.view_ref = Some(view_ref);
+                }
+                self.apply_focus(&self.places.wm_latest);
             }
             ShellMsg::NextFrameBegin(credits) => {
                 self.present_credits = self.present_credits.saturating_add(credits);
@@ -5909,9 +6841,94 @@ impl HirselShell {
                 let lw = ((width as f32) / scale).round().max(480.0) as u32;
                 let lh = ((height as f32) / scale).round().max(360.0) as u32;
                 let _ = self.flatland.set_scale(&self.ui_root_transform, &fmath::VecF { x: scale, y: scale });
-                if self.wm.send(&format!("RESIZE {lw} {lh}")).await.is_ok() {
+                if self.places.send_wm(&format!("RESIZE {lw} {lh}")).await.is_ok() {
                     let _ = self.apply_scene().await;
                 }
+            }
+        }
+    }
+
+    async fn handle_ui_hitbox_click(&mut self, hb: flatland_ui::UiHitBox, x: f32) {
+        let id = hb.instance_id.clone();
+        self.focused_instance = Some(id.clone());
+        let _ = self.places.send_wm(&format!("FOCUS {id}")).await;
+        match hb.kind {
+            flatland_ui::UiHitKind::Button { action } => {
+                let val = self
+                    .instances
+                    .get(&id)
+                    .and_then(|inst| inst.input_drafts.values().next().cloned())
+                    .unwrap_or_default();
+                let _ = self.dispatch_instance_event(&id, &action, "", &val).await;
+            }
+            flatland_ui::UiHitKind::Input { field, action } => {
+                if let Some(inst) = self.instances.get_mut(&id) {
+                    inst.focused_field = Some(field);
+                    inst.focused_action = Some(action);
+                }
+                let _ = self.apply_scene().await;
+            }
+            flatland_ui::UiHitKind::Toggle { action, next_checked } => {
+                let val = if next_checked { "true" } else { "false" };
+                let _ = self.dispatch_instance_event(&id, &action, "", val).await;
+            }
+            flatland_ui::UiHitKind::Slider { action, min, max } => {
+                let ratio = ((x - hb.x as f32) / (hb.w.max(1) as f32)).clamp(0.0, 1.0);
+                let v = min + ((max - min) as f32 * ratio).round() as u64;
+                let _ = self.dispatch_instance_event(&id, &action, "", &v.to_string()).await;
+            }
+            flatland_ui::UiHitKind::ToggleFloat => {
+                let _ = self.places.send_wm(&format!("TOGGLE_FLOAT {id}")).await;
+                if let Some(inst) = self.instances.get_mut(&id) {
+                    inst.wm_floating = !inst.wm_floating;
+                }
+                let _ = self.instances.save();
+                let _ = self.apply_scene().await;
+            }
+            flatland_ui::UiHitKind::MoveToFigments => {
+                let _ = self.move_instance(&id, instances::RenderTarget::Figments).await;
+            }
+            flatland_ui::UiHitKind::CloseInstance => {
+                let _ = self.close_instance(&id).await;
+            }
+        }
+    }
+
+    async fn commit_pointer_op(&mut self, op: wm_input::PointerOp) {
+        match op {
+            wm_input::PointerOp::Default => {}
+            wm_input::PointerOp::MoveFloating {
+                win_id,
+                orig_w,
+                orig_h,
+                cur_x,
+                cur_y,
+                moved,
+                ..
+            } => {
+                if moved {
+                    let xs = cur_x.max(0).to_string();
+                    let ys = cur_y.max(TOP_BAR_H as i32).to_string();
+                    let ws = orig_w.max(200).to_string();
+                    let hs = orig_h.max(140).to_string();
+                    let _ = self.places.send_wm2(&["FLOAT_SET", &win_id, &xs, &ys, &ws, &hs]).await;
+                }
+                let _ = self.apply_scene().await;
+            }
+            wm_input::PointerOp::ResizeFloating {
+                win_id,
+                cur_x,
+                cur_y,
+                cur_w,
+                cur_h,
+                ..
+            } => {
+                let xs = cur_x.max(0).to_string();
+                let ys = cur_y.max(TOP_BAR_H as i32).to_string();
+                let ws = cur_w.max(200).to_string();
+                let hs = cur_h.max(140).to_string();
+                let _ = self.places.send_wm2(&["FLOAT_SET", &win_id, &xs, &ys, &ws, &hs]).await;
+                let _ = self.apply_scene().await;
             }
         }
     }
@@ -5920,23 +6937,48 @@ impl HirselShell {
 fn spawn_mouse_listener(mouse_source: fptr::MouseSourceProxy, tx: UnboundedSender<ShellMsg>) {
     fasync::Task::local(async move {
         let mut was_pressed = false;
+        let mut transform: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
         loop {
             match mouse_source.watch().await {
                 Ok(events) => {
+                    let mut coalesced_move: Option<(f32, f32)> = None;
                     for e in events {
+                        if let Some(vp) = e.view_parameters {
+                            transform = vp.viewport_to_view_transform;
+                        }
+                        if let Some(si) = e.stream_info {
+                            if si.status == fptr::MouseViewStatus::Exited {
+                                if was_pressed {
+                                    was_pressed = false;
+                                    coalesced_move = None;
+                                    let _ = tx.unbounded_send(ShellMsg::MouseExit);
+                                }
+                            }
+                        }
                         if let Some(fptr::MousePointerSample {
-                            position_in_viewport: Some([x, y]),
+                            position_in_viewport: Some([px, py]),
                             pressed_buttons,
                             ..
                         }) = e.pointer_sample
                         {
+                            let vx = transform[0] * px + transform[3] * py + transform[6];
+                            let vy = transform[1] * px + transform[4] * py + transform[7];
                             let is_pressed =
                                 pressed_buttons.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
                             if is_pressed && !was_pressed {
-                                let _ = tx.unbounded_send(ShellMsg::MouseClick { x, y });
+                                coalesced_move = None;
+                                let _ = tx.unbounded_send(ShellMsg::MouseClick { x: vx, y: vy });
+                            } else if is_pressed && was_pressed {
+                                coalesced_move = Some((vx, vy));
+                            } else if !is_pressed && was_pressed {
+                                coalesced_move = None;
+                                let _ = tx.unbounded_send(ShellMsg::MouseUp { x: vx, y: vy });
                             }
                             was_pressed = is_pressed;
                         }
+                    }
+                    if let Some((mx, my)) = coalesced_move {
+                        let _ = tx.unbounded_send(ShellMsg::MouseMove { x: mx, y: my });
                     }
                 }
                 Err(_) => break,
@@ -5946,7 +6988,11 @@ fn spawn_mouse_listener(mouse_source: fptr::MouseSourceProxy, tx: UnboundedSende
     .detach();
 }
 
-fn spawn_keyboard_listener(view_ref: fviews::ViewRef, tx: UnboundedSender<ShellMsg>) {
+fn spawn_keyboard_listener(
+    view_ref: fviews::ViewRef,
+    tx: UnboundedSender<ShellMsg>,
+    input_locked_flag: Arc<AtomicBool>,
+) {
     fasync::Task::local(async move {
         let keyboard = match connect_to_protocol::<finput3::KeyboardMarker>() {
             Ok(k) => k,
@@ -5961,193 +7007,86 @@ fn spawn_keyboard_listener(view_ref: fviews::ViewRef, tx: UnboundedSender<ShellM
             warn!("Keyboard.add_listener failed: {e:?}");
             return;
         }
-        info!("Registered root KeyboardListener for Hirsel-OS global hotkeys, WM resize, SAS, and vm-dev typing");
-        let mut alt_down = false;
-        let mut ctrl_down = false;
-        let mut shift_down = false;
+        info!("Registered root KeyboardListener for Hirsel-OS global hotkeys, tiling/floating WM, SAS, and vm-dev typing");
+        let mut tracker = wm_input::ModifierTracker::default();
         while let Some(Ok(finput3::KeyboardListenerRequest::OnKeyEvent { event, responder })) =
             stream.next().await
         {
+            tracker.update(&event);
             let mut handled = finput3::KeyEventStatus::NotHandled;
             let is_pressed = event.type_ == Some(finput3::KeyEventType::Pressed);
-            let is_released = event.type_ == Some(finput3::KeyEventType::Released);
-            if is_pressed || is_released {
-                match event.key {
-                    Some(finput::Key::LeftAlt) | Some(finput::Key::RightAlt) => {
-                        alt_down = is_pressed;
-                    }
-                    Some(finput::Key::LeftCtrl) | Some(finput::Key::RightCtrl) => {
-                        ctrl_down = is_pressed;
-                    }
-                    Some(finput::Key::LeftShift) | Some(finput::Key::RightShift) => {
-                        shift_down = is_pressed;
-                    }
-                    _ => {}
-                }
-            }
             if is_pressed {
-                let mods = event.modifiers.unwrap_or(finput3::Modifiers::empty());
-                let alt = alt_down
-                    || mods.intersects(
-                        finput3::Modifiers::ALT
-                            | finput3::Modifiers::LEFT_ALT
-                            | finput3::Modifiers::RIGHT_ALT,
-                    );
-                let ctrl = ctrl_down
-                    || mods.intersects(
-                        finput3::Modifiers::CTRL
-                            | finput3::Modifiers::LEFT_CTRL
-                            | finput3::Modifiers::RIGHT_CTRL,
-                    );
-                let shift = shift_down
-                    || mods.intersects(
-                        finput3::Modifiers::SHIFT
-                            | finput3::Modifiers::LEFT_SHIFT
-                            | finput3::Modifiers::RIGHT_SHIFT,
-                    );
-
-                // Window Manager resize shortcuts:
-                //   Alt/Option + Left/Right/Up/Down (or H/J/K/L or [ / ] or 0 to reset)
-                //   Ctrl + Shift + Left/Right/Up/Down (or 0 to reset)
-                let resize_cmd: Option<&'static str> = if (alt && !ctrl) || (ctrl && shift) {
-                    match event.key {
-                        Some(finput::Key::Left) | Some(finput::Key::LeftBrace) => {
-                            Some("SPLIT_X_LEFT")
+                let is_locked = input_locked_flag.load(Ordering::Acquire);
+                if let Some(action) =
+                    wm_input::classify_global_shortcut(&tracker, &event, false, is_locked)
+                {
+                    match action {
+                        wm_input::GlobalKeyAction::WmCmd(cmd) => {
+                            let _ = tx.unbounded_send(ShellMsg::WmCommand { cmd, reply: None });
                         }
-                        Some(finput::Key::Right) | Some(finput::Key::RightBrace) => {
-                            Some("SPLIT_X_RIGHT")
+                        wm_input::GlobalKeyAction::ToggleActivity => {
+                            let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                                cmd: "TOGGLE_ACTIVITY".into(),
+                                reply: None,
+                            });
+                            let _ = tx.unbounded_send(ShellMsg::ActivityTick);
                         }
-                        Some(finput::Key::Up) => Some("SPLIT_Y_UP"),
-                        Some(finput::Key::Down) => Some("SPLIT_Y_DOWN"),
-                        Some(finput::Key::H) if alt && !ctrl => Some("SPLIT_X_LEFT"),
-                        Some(finput::Key::L) if alt && !ctrl => Some("SPLIT_X_RIGHT"),
-                        Some(finput::Key::K) if alt && !ctrl => Some("SPLIT_Y_UP"),
-                        Some(finput::Key::J) if alt && !ctrl => Some("SPLIT_Y_DOWN"),
-                        Some(finput::Key::Key0) => Some("SPLIT_RESET"),
-                        _ => None,
+                        wm_input::GlobalKeyAction::StageDemoEffect => {
+                            let _ = tx.unbounded_send(ShellMsg::StageEffect {
+                                effect: StagedHttpEffect {
+                                    host: "127.0.0.1".into(),
+                                    port: 7780,
+                                    scheme: "http".into(),
+                                    path: "/_hirsel/echo-target".into(),
+                                    method: "POST".into(),
+                                },
+                                cost_micros: 250_000,
+                                summary: "POST_/repos/Ascending-AI/figments/pulls".into(),
+                                reply: None,
+                            });
+                        }
                     }
-                } else {
-                    None
-                };
-
-                if let Some(wm_cmd) = resize_cmd {
-                    let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                        cmd: wm_cmd.into(),
-                        reply: None,
-                    });
                     handled = finput3::KeyEventStatus::Handled;
                 } else {
-                match event.key {
-                    Some(finput::Key::F1) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "FOCUS figments".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F2) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_DEV".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F3) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_WEB".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F4) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_ROOM".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F5) => {
-                        let _ = tx.unbounded_send(ShellMsg::StageEffect {
-                            effect: StagedHttpEffect {
-                                host: "127.0.0.1".into(),
-                                port: 7780,
-                                scheme: "http".into(),
-                                path: "/_hirsel/echo-target".into(),
-                                method: "POST".into(),
-                            },
-                            cost_micros: 250_000,
-                            summary: "POST_/repos/Ascending-AI/figments/pulls".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F6) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_SAS".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F7) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_ACTIVITY".into(),
-                            reply: None,
-                        });
-                        let _ = tx.unbounded_send(ShellMsg::ActivityTick);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F8) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "REVOKE".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::F11) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "TOGGLE_FULLSCREEN".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Up) => {
-                        let _ = tx.unbounded_send(ShellMsg::KeyUp);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Down) => {
-                        let _ = tx.unbounded_send(ShellMsg::KeyDown);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Enter) | Some(finput::Key::KeypadEnter) => {
-                        let _ = tx.unbounded_send(ShellMsg::DevKeyEnter);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Escape) => {
-                        let _ = tx.unbounded_send(ShellMsg::WmCommand {
-                            cmd: "DENY".into(),
-                            reply: None,
-                        });
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Backspace) => {
-                        let _ = tx.unbounded_send(ShellMsg::DevKeyBackspace);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    Some(finput::Key::Tab) => {
-                        let _ = tx.unbounded_send(ShellMsg::SasCycleHost);
-                        handled = finput3::KeyEventStatus::Handled;
-                    }
-                    _ => {
-                        if let Some(finput3::KeyMeaning::Codepoint(cp)) = event.key_meaning {
-                            if let Some(ch) = char::from_u32(cp) {
-                                if !ch.is_control() {
-                                    let _ = tx.unbounded_send(ShellMsg::DevKeyChar(ch));
-                                    handled = finput3::KeyEventStatus::Handled;
+                    match event.key {
+                        Some(finput::Key::Up) => {
+                            let _ = tx.unbounded_send(ShellMsg::KeyUp);
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        Some(finput::Key::Down) => {
+                            let _ = tx.unbounded_send(ShellMsg::KeyDown);
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        Some(finput::Key::Enter) | Some(finput::Key::KeypadEnter) => {
+                            let _ = tx.unbounded_send(ShellMsg::DevKeyEnter);
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        Some(finput::Key::Escape) => {
+                            let _ = tx.unbounded_send(ShellMsg::WmCommand {
+                                cmd: "CLOSE_OR_DENY".into(),
+                                reply: None,
+                            });
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        Some(finput::Key::Backspace) => {
+                            let _ = tx.unbounded_send(ShellMsg::DevKeyBackspace);
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        Some(finput::Key::Tab) => {
+                            let _ = tx.unbounded_send(ShellMsg::SasCycleHost);
+                            handled = finput3::KeyEventStatus::Handled;
+                        }
+                        _ => {
+                            if let Some(finput3::KeyMeaning::Codepoint(cp)) = event.key_meaning {
+                                if let Some(ch) = char::from_u32(cp) {
+                                    if !ch.is_control() {
+                                        let _ = tx.unbounded_send(ShellMsg::DevKeyChar(ch));
+                                        handled = finput3::KeyEventStatus::Handled;
+                                    }
                                 }
                             }
                         }
                     }
-                }
                 }
             }
             let _ = responder.send(handled);
@@ -6337,34 +7276,20 @@ async fn handle_http_conn(
     let raw_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
     let body = raw_body.trim();
 
-    // Read-only self-hosted font serving (Host Grotesk + Fragment Mono WOFF2) for both :7711 and :7712
-    if method == "GET" && path.starts_with("/assets/fonts/") {
-        let fname = &path["/assets/fonts/".len()..];
-        let safe = matches!(
-            fname,
-            "fonts.css"
-                | "host-grotesk-latin.woff2"
-                | "host-grotesk-latin-ext.woff2"
-                | "fragment-mono-latin.woff2"
-        );
-        if safe {
-            let fpath = format!("/pkg/data/figments/fonts/{fname}");
-            if let Ok(bytes) = std::fs::read(&fpath) {
-                let ctype = if fname.ends_with(".css") {
-                    "text/css; charset=utf-8"
-                } else {
-                    "font/woff2"
-                };
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
-                    bytes.len()
-                );
-                stream.write_all(hdr.as_bytes()).await?;
-                stream.write_all(&bytes).await?;
-                stream.flush().await?;
-                return Ok(());
-            }
+    // Delegate ALL static `/assets/*` requests (fonts, themes.css, figments-canvas.js, hirsel-ui.js)
+    // to the isolated pure-Hirsel `hirsel-assets` (`std.http` + `std.assets`) Place on 127.0.0.1:7713!
+    if (method == "GET" || method == "HEAD") && path.starts_with("/assets/") {
+        if let Err(e) = assets_client::proxy_asset_request(method, path, header_block, &mut stream).await {
+            warn!("hirsel-assets proxy error for {path}: {e:#}");
+            let msg = "asset place unavailable";
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
         }
+        return Ok(());
     }
 
     // Isolated Untrusted Web Server (:7712): ZERO privileged /_hirsel/* routes!
@@ -6411,6 +7336,29 @@ async fn handle_http_conn(
         stream.write_all(resp.as_bytes()).await?;
         stream.flush().await?;
         return Ok(());
+    }
+
+    // Host Control API (:7780): reject browser cross-origin requests (`Origin` or `Sec-Fetch-Site`)
+    // so untrusted web pages in Chromium can NEVER drive host-side control routes!
+    if role == HttpRole::HostControl {
+        let has_browser_origin = header_block.lines().any(|l| {
+            if let Some((k, _)) = l.split_once(':') {
+                let kl = k.trim();
+                kl.eq_ignore_ascii_case("origin") || kl.eq_ignore_ascii_case("sec-fetch-site")
+            } else {
+                false
+            }
+        });
+        if has_browser_origin {
+            let err_body = r#"{"error":"browser_origin_blocked_on_host_control"}"#;
+            let resp = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
     }
 
     // Figments Web Server (:7711): require per-boot 128-bit capability nonce on all POST /_hirsel/* mutations!
@@ -7019,17 +7967,6 @@ async fn handle_http_conn(
             "text/html; charset=utf-8",
             web_content::FIGMENTS_INDEX_HTML.replace("__HIRSEL_TOKEN__", session_token),
         ),
-        ("GET", "/assets/figments-canvas.js") => {
-            match std::fs::read_to_string("/pkg/data/figments/figments-canvas.js") {
-                Ok(js) => ("200 OK", "application/javascript; charset=utf-8", js),
-                Err(_) => ("404 Not Found", "text/plain", "missing figments-canvas.js".to_string()),
-            }
-        }
-        ("GET", "/assets/hirsel-ui.js") => (
-            "200 OK",
-            "application/javascript; charset=utf-8",
-            web_content::HIRSEL_UI_JS.to_string(),
-        ),
         ("GET", p) if p.starts_with("/app-ui/") => {
             let id = p
                 .trim_start_matches("/app-ui/")
@@ -7046,12 +7983,6 @@ async fn handle_http_conn(
                 "text/html; charset=utf-8",
                 web_content::render_standalone_instance_html(&id, &theme),
             )
-        }
-        ("GET", "/assets/themes.css") => {
-            match std::fs::read_to_string("/pkg/data/figments/themes.css") {
-                Ok(css) => ("200 OK", "text/css; charset=utf-8", css),
-                Err(_) => ("404 Not Found", "text/plain", "missing themes.css".to_string()),
-            }
         }
         ("GET", "/_hirsel/ink") => {
             let (otx, orx) = oneshot::channel();
@@ -7420,7 +8351,7 @@ async fn handle_http_conn(
     };
 
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{payload}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream.write_all(resp.as_bytes()).await?;

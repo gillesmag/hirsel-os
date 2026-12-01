@@ -6,6 +6,8 @@ fn os_name() -> String {
         Fuchsia => "Zircon/Fuchsia",
         Linux => "Linux",
         Macos => "macOS",
+        Ios => "iOS",
+        Freestanding => "Freestanding",
     }
 }
 
@@ -13,6 +15,7 @@ fn arch_name() -> String {
     match target.arch {
         X86_64 => "x86_64",
         Aarch64 => "aarch64",
+        Wasm32 => "wasm32",
     }
 }
 
@@ -31,28 +34,7 @@ pub fn main(out: Stdout, clock: Clock, rng: Random) -> Result[(), Exit] waits {
 
     let t1 = host.mono_ns(clock)
 
-    let mut line = string.new()
-    string.push(mut line, "hello from native Hirsel on ")
-    string.push(mut line, os_name())
-    string.push(mut line, " (")
-    string.push(mut line, arch_name())
-    string.push(mut line, ")!\n")
-
-    string.push(mut line, "  mono_ns:  t0=")
-    string.push_u64(mut line, t0)
-    string.push(mut line, " t1=")
-    string.push_u64(mut line, t1)
-    string.push(mut line, " delta=")
-    string.push_u64(mut line, t1 - t0)
-    string.push(mut line, " ns\n")
-
-    string.push(mut line, "  cprng:    0x")
-    string.push(mut line, rand_hex)
-    string.push(mut line, "\n")
-
-    string.push(mut line, "  sum(1..=100) = ")
-    string.push_u64(mut line, sum)
-    string.push(mut line, "\n")
+    let line = "hello from native Hirsel on \(os_name()) (\(arch_name()))!\n  mono_ns:  t0=\(t0) t1=\(t1) delta=\(t1 - t0) ns\n  cprng:    0x\(rand_hex)\n  sum(1..=100) = \(sum)\n"
 
     let _ = stdout.write(out, line)
     Ok(())

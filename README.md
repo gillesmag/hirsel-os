@@ -70,7 +70,7 @@ Zircon's `userboot` launches `bin/hirsel-init` directly (`userboot.next=bin/hirs
 ## Upstreamable Patches
 
 - [`patches/zircon-amd-svm.patch`](patches/zircon-amd-svm.patch): Full AMD-V (SVM) + Nested Page Tables (NPT) hypervisor backend for Zircon (`zircon/kernel/arch/x86/hypervisor/`), including KVM `pvclock` MSRs & `KVM_HC_CLOCK_PAIRING`, x2APIC MSR + `IA32_TSC_DEADLINE` timer virtualization, `KVMKVMKVM` CPUID, MSRPM passthrough, and x86-64 MMIO instruction-length decoding for nested KVM (`ktest x86_hypervisor_guest` passes 3/3; boots upstream Linux 6.1.102 to PID 1).
-- [`patches/hirsel-fuchsia-target.patch`](patches/hirsel-fuchsia-target.patch): `x86_64-unknown-fuchsia` compiler target, runtime host provider (`host/fuchsia/`), and Zircon-channel `Dir` capability client (`zircon_dir.rs`) for Hirsel.
+- [`patches/hirsel-fuchsia-target.patch`](patches/hirsel-fuchsia-target.patch): `x86_64-unknown-fuchsia` & `aarch64-unknown-fuchsia` compiler targets, runtime host provider (`host/fuchsia/`), and Zircon-channel `Dir` capability client (`zircon_dir.rs`) for Hirsel (checked out on branch `fuchsia-target` in `third-party/hirsel`, built with `just build-hirsel-compiler`).
 
 ---
 

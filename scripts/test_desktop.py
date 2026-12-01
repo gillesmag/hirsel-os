@@ -373,9 +373,10 @@ def main() -> int:
         print("=== 6. Verify Focus Anti-Spoofing + Compositor Clicks + Multi-Origin Web #2 + Powerbox ===")
         _, st = http_req("POST", "/_hirsel/spoof-focus", "web_untrusted")
         assert st["focused"] == "figments", f"Focus spoof not blocked: {st}"
-        _, st = http_req("POST", "/_hirsel/click", json.dumps({"x": 280, "y": 18}))
+        # Click Shell pill (x=194..268) and Web pill (x=366..438) from script.rs::top_bar_left_pills
+        _, st = http_req("POST", "/_hirsel/click", json.dumps({"x": 231, "y": 18}))
         assert st["layout"]["vm_dev"] is not None
-        _, st = http_req("POST", "/_hirsel/click", json.dumps({"x": 365, "y": 18}))
+        _, st = http_req("POST", "/_hirsel/click", json.dumps({"x": 402, "y": 18}))
         assert st["layout"]["web"] is not None
 
         # Multi-origin switch spawns a brand-new OS-isolated fuchsia.web.Context on :7712!

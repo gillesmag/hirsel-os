@@ -1,0 +1,13 @@
+pkg_v1.Workspace(
+    members: [
+        "hirsel-wm",
+        "hirsel-board",
+        "hirsel-agent",
+        "hirsel-places",
+        "hirsel-assets",
+        "hirsel-js",
+        "examples/hello-fuchsia",
+        "examples/hello-remote",
+        "examples/hello-caps",
+    ],
+)

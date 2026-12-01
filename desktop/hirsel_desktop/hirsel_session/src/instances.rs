@@ -48,6 +48,10 @@ pub struct UiInstance {
     pub args: String,
     pub target: RenderTarget,
     #[serde(default)]
+    pub wm_floating: bool,
+    #[serde(default)]
+    pub workspace: u64,
+    #[serde(default)]
     pub state: Map<String, Value>,
     #[serde(default)]
     pub ui_tree: Option<Value>,
@@ -69,6 +73,28 @@ pub struct UiInstance {
     pub focused_action: Option<String>,
     #[serde(skip)]
     pub input_drafts: HashMap<String, String>,
+}
+
+/// Recursively checks whether a declarative `ui@1` tree contains an embedded foreign `surface`
+/// (e.g., an isolated Chromium WebEngine browser frame). Units containing browser surfaces
+/// must stay in native Flatland and never downgrade into a Figments DOM iframe.
+pub fn ui_tree_contains_surface(node: &Value) -> bool {
+    if node.get("t").and_then(|v| v.as_str()) == Some("surface") {
+        return true;
+    }
+    if let Some(child) = node.get("child") {
+        if ui_tree_contains_surface(child) {
+            return true;
+        }
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for ch in children {
+            if ui_tree_contains_surface(ch) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn default_x() -> i32 {
@@ -109,27 +135,36 @@ pub struct LayoutRect {
 impl LayoutRect {
     pub fn from_json(v: &Value) -> Option<Self> {
         let obj = v.as_object()?;
-        let x = obj.get("x")?.as_i64()? as i32;
-        let y = obj.get("y")?.as_i64()? as i32;
-        let w = obj.get("w")?.as_i64()? as i32;
-        let h = obj.get("h")?.as_i64()? as i32;
+        let x = i32::try_from(obj.get("x")?.as_i64()?).ok()?;
+        let y = i32::try_from(obj.get("y")?.as_i64()?).ok()?;
+        let w = i32::try_from(obj.get("w")?.as_i64()?).ok()?;
+        let h = i32::try_from(obj.get("h")?.as_i64()?).ok()?;
         Some(Self { x, y, w, h })
     }
 
     pub fn is_valid_in(&self, screen_w: i32, screen_h: i32, top_bar_h: i32) -> bool {
-        self.w >= 64
-            && self.h >= 64
-            && self.x >= 0
-            && self.y >= top_bar_h
-            && self.x + self.w <= screen_w
-            && self.y + self.h <= screen_h
+        let x = self.x as i64;
+        let y = self.y as i64;
+        let w = self.w as i64;
+        let h = self.h as i64;
+        w >= 64
+            && h >= 64
+            && x >= 0
+            && y >= top_bar_h as i64
+            && x + w <= screen_w as i64
+            && y + h <= screen_h as i64
     }
 
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.x < other.x + other.w
-            && self.x + self.w > other.x
-            && self.y < other.y + other.h
-            && self.y + self.h > other.y
+        let ax1 = self.x as i64;
+        let ay1 = self.y as i64;
+        let ax2 = ax1 + self.w as i64;
+        let ay2 = ay1 + self.h as i64;
+        let bx1 = other.x as i64;
+        let by1 = other.y as i64;
+        let bx2 = bx1 + other.w as i64;
+        let by2 = by1 + other.h as i64;
+        ax1 < bx2 && ax2 > bx1 && ay1 < by2 && ay2 > by1
     }
 }
 
@@ -218,6 +253,21 @@ impl WmLayoutPlan {
                 .find(|(id, _)| id == exp)
                 .with_context(|| format!("wm invariant failed: missing pane `{exp}`"))?;
             rects.push((found.0.as_str(), found.1));
+        }
+        // Reject duplicate or unexpected extra panes (exact bijection on tiled panes)
+        if self.panes.len() != expected_panes.len() {
+            anyhow::bail!(
+                "wm invariant failed: pane count mismatch (expected {}, got {})",
+                expected_panes.len(),
+                self.panes.len()
+            );
+        }
+        for i in 0..self.panes.len() {
+            for j in (i + 1)..self.panes.len() {
+                if self.panes[i].0 == self.panes[j].0 {
+                    anyhow::bail!("wm invariant failed: duplicate pane `{}`", self.panes[i].0);
+                }
+            }
         }
         for (name, r) in &rects {
             if !r.is_valid_in(screen_w, screen_h, top_bar_h) {
@@ -374,6 +424,8 @@ impl InstanceRegistry {
             unit: unit.to_string(),
             args: args.to_string(),
             target,
+            wm_floating: false,
+            workspace: 0,
             state: Map::new(),
             ui_tree: None,
             x,

@@ -22,21 +22,15 @@ fidl("fuchsia.hirsel.acp") {
   public_deps = [ "//zircon/vdso/zx" ]
 }
 
-resource("hirsel_wm_bin") {
-  sources = [ "prebuilt/${target_cpu}/hirsel-wm" ]
-  outputs = [ "bin/hirsel-wm" ]
+resource("hirsel_places_bin") {
+  sources = [ "prebuilt/${target_cpu}/hirsel-places" ]
+  outputs = [ "bin/hirsel-places" ]
   allow_binary_output_dir = true
 }
 
-resource("hirsel_board_bin") {
-  sources = [ "prebuilt/${target_cpu}/hirsel-board" ]
-  outputs = [ "bin/hirsel-board" ]
-  allow_binary_output_dir = true
-}
-
-resource("hirsel_agent_bin") {
-  sources = [ "prebuilt/${target_cpu}/hirsel-agent" ]
-  outputs = [ "bin/hirsel-agent" ]
+resource("hirsel_assets_bin") {
+  sources = [ "prebuilt/${target_cpu}/hirsel-assets" ]
+  outputs = [ "bin/hirsel-assets" ]
   allow_binary_output_dir = true
 }
 
@@ -98,6 +92,11 @@ if (target_cpu == "x64") {
 resource("figments_canvas_js") {
   sources = [ "assets/figments-canvas.js" ]
   outputs = [ "data/figments/figments-canvas.js" ]
+}
+
+resource("figments_hirsel_ui_js") {
+  sources = [ "assets/hirsel-ui.js" ]
+  outputs = [ "data/figments/hirsel-ui.js" ]
 }
 
 resource("figments_themes_css") {
@@ -178,9 +177,8 @@ rustc_binary("hirsel_shell_bin") {
   sources = [
     "src/acp_bridge.rs",
     "src/activity.rs",
-    "src/agent_client.rs",
     "src/apps.rs",
-    "src/board_client.rs",
+    "src/assets_client.rs",
     "src/eval_client.rs",
     "src/flatland_ui.rs",
     "src/hw.rs",
@@ -188,6 +186,7 @@ rustc_binary("hirsel_shell_bin") {
     "src/js_client.rs",
     "src/main.rs",
     "src/painter.rs",
+    "src/places_client.rs",
     "src/repl.rs",
     "src/script.rs",
     "src/shell.rs",
@@ -196,7 +195,7 @@ rustc_binary("hirsel_shell_bin") {
     "src/vm_client.rs",
     "src/vt100.rs",
     "src/web_content.rs",
-    "src/wm_client.rs",
+    "src/wm_input.rs",
   ]
   deps = [
     ":fuchsia.hirsel.acp_rust",
@@ -285,18 +284,18 @@ fuchsia_component("hirsel_shell_component") {
     ":figments_font_grotesk_latin",
     ":figments_font_mono",
     ":figments_fonts_css",
+    ":figments_hirsel_ui_js",
     ":figments_themes_css",
-    ":hirsel_agent_bin",
     ":hirsel_agent_src",
-    ":hirsel_board_bin",
+    ":hirsel_assets_bin",
     ":hirsel_board_src",
     ":hirsel_eval_bin",
     ":hirsel_js_bin",
     ":hirsel_os_lib",
+    ":hirsel_places_bin",
     ":hirsel_shell_bin",
     ":hirsel_ui_lib",
     ":hirsel_vm_host_bin",
-    ":hirsel_wm_bin",
     ":hirsel_wm_src",
   ]
   if (target_cpu == "x64") {

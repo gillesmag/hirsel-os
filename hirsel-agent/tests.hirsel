@@ -79,6 +79,7 @@ fn agent_safety_model_holds() -> Result[(), ()] {
         done: model_done,
         always: take always,
         sometimes: take sometimes,
+        sometimes_step: list.new(),
         show: model_show,
     )
     let bounds = std.model.Bounds(

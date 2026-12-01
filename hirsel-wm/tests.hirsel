@@ -1,118 +1,15 @@
-// Formal exhaustive model checking (std.model.explore) + unit laws
-// for hirsel-wm security, focus, SAS, ceremony, Bank, and layout invariants.
+// Formal exhaustive model checking (`std.model.explore` -> `Closed`) + geometry boundary sweeps
+// for hirsel-wm:
+//   1. `wm_policy_model_closed`: Closed security/trusted-path model (SAS, Ceremony, Bank,
+//      Outbox, focus anti-spoofing, lock blocks user layout mutations, CloseSas, Revoke/Restore, Powerbox).
+//   2. `wm_structure_model_closed`: Closed window-management structure model (K=3 windows,
+//      2 workspaces, 1..3 columns, tabbed toggle, floating, fullscreen roundtrip, scratchpad,
+//      MRU focus repair, unique window placement, no empty columns).
+//   3. `wm_geometry_boundary_sweeps`: Exhaustive geometry sweeps across 320x240..2560x1440,
+//      u64::MAX overflow clamping, 0..16 panes, derived tab overflow, derived column folding,
+//      floating Mutter clamping, and small-screen ceremony card bounds.
 
-type ModelAct = ActStart
-    | ActToggleDev
-    | ActToggleActivity
-    | ActToggleWeb
-    | ActFocusDev
-    | ActClientSpoofFocus
-    | ActToggleSas
-    | ActStageValid
-    | ActStageOverBudget
-    | ActApproveGood
-    | ActApproveBadDigest
-    | ActDeny
-    | ActRevoke
-    | ActClipCopy
-    | ActPowerboxPaste
-
-fn model_actions(s: wm.WmState, mut out: List[ModelAct]) {
-    let _ = s.width
-    list.push(mut out, ActToggleDev)
-    list.push(mut out, ActToggleActivity)
-    list.push(mut out, ActToggleWeb)
-    list.push(mut out, ActFocusDev)
-    list.push(mut out, ActClientSpoofFocus)
-    list.push(mut out, ActToggleSas)
-    list.push(mut out, ActStageValid)
-    list.push(mut out, ActStageOverBudget)
-    list.push(mut out, ActApproveGood)
-    list.push(mut out, ActApproveBadDigest)
-    list.push(mut out, ActDeny)
-    list.push(mut out, ActRevoke)
-    list.push(mut out, ActClipCopy)
-    list.push(mut out, ActPowerboxPaste)
-}
-
-fn clone_state(s: wm.WmState) -> wm.WmState {
-    wm.WmState(
-        width: s.width,
-        height: s.height,
-        split_x_pct: s.split_x_pct,
-        split_y_pct: s.split_y_pct,
-        room: s.room,
-        show_dev: s.show_dev,
-        show_activity: s.show_activity,
-        show_web: s.show_web,
-        focused: s.focused,
-        sas_active: s.sas_active,
-        capture_allowed: s.capture_allowed,
-        agent_conn_active: s.agent_conn_active,
-        bank_limit_micros: s.bank_limit_micros,
-        bank_spent_micros: s.bank_spent_micros,
-        approved_count: s.approved_count,
-        denied_count: s.denied_count,
-        clip_figments: s.clip_figments,
-        clip_dev: s.clip_dev,
-        clip_web: s.clip_web,
-        powerbox_transfers: s.powerbox_transfers,
-        outbox: wm.OutboxItem(
-            id: s.outbox.id,
-            digest: s.outbox.digest,
-            cost_micros: s.outbox.cost_micros,
-            status: s.outbox.status,
-            target: string.from(s.outbox.target),
-            summary: string.from(s.outbox.summary),
-        ),
-    )
-}
-
-fn model_step(s: wm.WmState, a: ModelAct) -> wm.WmState {
-    let cur = clone_state(s)
-    match a {
-        ActStart => take cur,
-        ActToggleDev => wm.step(take cur, ToggleDev),
-        ActToggleActivity => wm.step(take cur, ToggleActivity),
-        ActToggleWeb => wm.step(take cur, ToggleWeb),
-        ActFocusDev => wm.step(take cur, UserFocus(d: VmDev)),
-        ActClientSpoofFocus => wm.step(take cur, ClientFocusRequest(d: WebUntrusted)),
-        ActToggleSas => wm.step(take cur, ToggleSas),
-        ActStageValid => wm.step(take cur, StageEffect(id: 1u64, digest: 4242u64, cost_micros: 2_500_000u64, target: "webhook", summary: "deploy")),
-        ActStageOverBudget => wm.step(take cur, StageEffect(id: 2u64, digest: 9999u64, cost_micros: 9_000_000u64, target: "webhook", summary: "huge")),
-        ActApproveGood => wm.step(take cur, ApproveEffect(id: 1u64, digest: 4242u64)),
-        ActApproveBadDigest => wm.step(take cur, ApproveEffect(id: 1u64, digest: 1111u64)),
-        ActDeny => wm.step(take cur, DenyEffect),
-        ActRevoke => wm.step(take cur, RevokeAgentConn),
-        ActClipCopy => wm.step(take cur, ClipCopy(d: Figments, tag: 77u64)),
-        ActPowerboxPaste => wm.step(take cur, PowerboxPaste(from: Figments, to: VmDev)),
-    }
-}
-
-fn model_done(s: wm.WmState) -> bool {
-    let _ = s.width
-    false
-}
-
-fn model_show(a: ModelAct, mut out: String) {
-    match a {
-        ActStart => string.push(mut out, "start"),
-        ActToggleDev => string.push(mut out, "toggle_dev"),
-        ActToggleActivity => string.push(mut out, "toggle_activity"),
-        ActToggleWeb => string.push(mut out, "toggle_web"),
-        ActFocusDev => string.push(mut out, "focus_dev"),
-        ActClientSpoofFocus => string.push(mut out, "client_spoof_focus"),
-        ActToggleSas => string.push(mut out, "toggle_sas"),
-        ActStageValid => string.push(mut out, "stage_valid"),
-        ActStageOverBudget => string.push(mut out, "stage_over_budget"),
-        ActApproveGood => string.push(mut out, "approve_good"),
-        ActApproveBadDigest => string.push(mut out, "approve_bad_digest"),
-        ActDeny => string.push(mut out, "deny"),
-        ActRevoke => string.push(mut out, "revoke"),
-        ActClipCopy => string.push(mut out, "clip_copy"),
-        ActPowerboxPaste => string.push(mut out, "powerbox_paste"),
-    }
-}
+// ── Shared Geometry & Structural Invariant Predicates ─────────────────────────
 
 fn rect_in_bounds(r: wm.Rect, w: u64, h: u64) -> bool {
     r.y >= wm.TOP_BAR_H && r.w > 0u64 && r.h > 0u64 && r.x + r.w <= w && r.y + r.h <= h
@@ -122,128 +19,415 @@ fn rects_disjoint(a: wm.Rect, b: wm.Rect) -> bool {
     (a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) || (b.y + b.h <= a.y)
 }
 
-fn law_sas_and_ceremony_lock(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
-    let _ = prev.width
-    let _ = a
-    if next.sas_active || wm.ceremony_active(next) {
-        !next.capture_allowed && next.focused == TrustedChrome
+fn check_layout_sound(s: wm.WmState) -> bool {
+    let l = wm.compute_layout(s)
+    let sw = wm.safe_screen_w(s.width)
+    let sh = wm.safe_screen_h(s.height)
+
+    // Ceremony rect bijection & bounds
+    if wm.input_locked_to_trusted(s) {
+        match l.ceremony {
+            Some(cr) => {
+                if !rect_in_bounds(cr, sw, sh) {
+                    return false
+                }
+            },
+            None => return false,
+        }
     } else {
-        next.capture_allowed && next.focused != TrustedChrome
+        if l.ceremony != None {
+            return false
+        }
+    }
+
+    if l.display_too_small {
+        return true
+    }
+
+    // Check every visible placement is in-bounds, and every pair of visible tiled rects is disjoint
+    let n = list.len(l.placements)
+    let mut i = 0u64
+    while i < n {
+        let p = l.placements[i]
+        if p.visible {
+            if !rect_in_bounds(p.rect, sw, sh) {
+                return false
+            }
+            if p.layer == "tiled" {
+                let mut j = i + 1u64
+                while j < n {
+                    let q = l.placements[j]
+                    if q.visible && q.layer == "tiled" {
+                        if !rects_disjoint(p.rect, q.rect) {
+                            return false
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    // Check tab bars are in-bounds and disjoint from visible tiled panes
+    let mut bi = 0u64
+    while bi < list.len(l.tab_bars) {
+        let tb = l.tab_bars[bi]
+        if !rect_in_bounds(tb.rect, sw, sh) {
+            return false
+        }
+        let mut pi = 0u64
+        while pi < n {
+            let p = l.placements[pi]
+            if p.visible && p.layer == "tiled" {
+                if !rects_disjoint(tb.rect, p.rect) {
+                    return false
+                }
+            }
+            pi += 1u64
+        }
+        bi += 1u64
+    }
+    true
+}
+
+fn check_structure_invariants(s: wm.WmState) -> bool {
+    // 1. Every workspace has 0..=MAX_COLS columns, and no column is empty
+    let mut wi = 0u64
+    while wi < list.len(s.workspaces) {
+        let ws = s.workspaces[wi]
+        let nc = list.len(ws.cols)
+        if nc > wm.MAX_COLS {
+            return false
+        }
+        let mut ci = 0u64
+        while ci < nc {
+            let clen = list.len(ws.cols[ci].windows)
+            if clen == 0u64 || ws.cols[ci].active_idx >= clen {
+                return false
+            }
+            ci += 1u64
+        }
+        wi += 1u64
+    }
+
+    // 2. Every window in s.windows has a unique ID and appears in EXACTLY ONE slot
+    //    (its workspace column, its workspace floating_order, or scratchpad_order)
+    let nw = list.len(s.windows)
+    let mut i = 0u64
+    while i < nw {
+        let rec = s.windows[i]
+        // No duplicate window IDs
+        let mut j = i + 1u64
+        while j < nw {
+            if s.windows[j].id == rec.id {
+                return false
+            }
+            j += 1u64
+        }
+        // Count total occurrences across all workspaces + scratchpad
+        let mut occ = 0u64
+        let mut k = 0u64
+        while k < list.len(s.workspaces) {
+            let ws = s.workspaces[k]
+            let mut ci = 0u64
+            while ci < list.len(ws.cols) {
+                let mut ri = 0u64
+                while ri < list.len(ws.cols[ci].windows) {
+                    if ws.cols[ci].windows[ri] == rec.id {
+                        occ += 1u64
+                    }
+                    ri += 1u64
+                }
+                ci += 1u64
+            }
+            let mut fi = 0u64
+            while fi < list.len(ws.floating_order) {
+                if ws.floating_order[fi] == rec.id {
+                    occ += 1u64
+                }
+                fi += 1u64
+            }
+            k += 1u64
+        }
+        let mut si = 0u64
+        while si < list.len(s.scratchpad_order) {
+            if s.scratchpad_order[si] == rec.id {
+                occ += 1u64
+            }
+            si += 1u64
+        }
+        if occ != 1u64 {
+            return false
+        }
+        i += 1u64
+    }
+
+    // 3. No orphan entries in cols/floating/scratchpad outside s.windows
+    let mut total_slots = list.len(s.scratchpad_order)
+    let mut wk = 0u64
+    while wk < list.len(s.workspaces) {
+        let ws = s.workspaces[wk]
+        total_slots += list.len(ws.floating_order)
+        let mut ci = 0u64
+        while ci < list.len(ws.cols) {
+            total_slots += list.len(ws.cols[ci].windows)
+            ci += 1u64
+        }
+        wk += 1u64
+    }
+    if total_slots != nw {
+        return false
+    }
+
+    // 4. Focused window validity
+    if wm.input_locked_to_trusted(s) {
+        if s.focused != TrustedChrome || s.focused_id != "trusted_chrome" || s.capture_allowed {
+            return false
+        }
+    } else {
+        if !s.capture_allowed || s.focused == TrustedChrome || s.focused_id == "trusted_chrome" {
+            return false
+        }
+        let ws = s.workspaces[s.active_ws]
+        let has_any = list.len(ws.cols) > 0u64 || list.len(ws.floating_order) > 0u64 || s.scratchpad_visible != None
+        if has_any && string.byte_len(s.focused_id) == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+// ── Suite 1: Closed Security & Trusted-Path Policy Model ──────────────────────
+
+type PolicyAct = PolStart
+    | PolToggleDev
+    | PolToggleWeb
+    | PolFocusDev
+    | PolClientSpoofFocus
+    | PolToggleSas
+    | PolCloseSas
+    | PolStageValid
+    | PolStageOverBudget
+    | PolApproveGood
+    | PolApproveBadDigest
+    | PolDeny
+    | PolRevoke
+    | PolRestore
+    | PolClipCopy
+    | PolPowerboxPaste
+    | PolToggleRoom
+
+fn pol_actions(s: wm.WmState, mut out: List[PolicyAct]) {
+    let _ = s.width
+    list.push(mut out, PolToggleDev)
+    list.push(mut out, PolToggleWeb)
+    list.push(mut out, PolFocusDev)
+    list.push(mut out, PolClientSpoofFocus)
+    list.push(mut out, PolToggleSas)
+    list.push(mut out, PolCloseSas)
+    list.push(mut out, PolStageValid)
+    list.push(mut out, PolStageOverBudget)
+    list.push(mut out, PolApproveGood)
+    list.push(mut out, PolApproveBadDigest)
+    list.push(mut out, PolDeny)
+    list.push(mut out, PolRevoke)
+    list.push(mut out, PolRestore)
+    list.push(mut out, PolClipCopy)
+    list.push(mut out, PolPowerboxPaste)
+    list.push(mut out, PolToggleRoom)
+}
+
+fn cap_telemetry(take s: wm.WmState) -> wm.WmState {
+    // Cap unbounded monotonic telemetry counters at 1 for state-space closure;
+    // no transition guard reads denied_count, approved_count, or powerbox_transfers.
+    let mut out = take s
+    if out.denied_count > 1u64 { out.denied_count = 1u64 }
+    if out.approved_count > 1u64 { out.approved_count = 1u64 }
+    if out.powerbox_transfers > 1u64 { out.powerbox_transfers = 1u64 }
+    take out
+}
+
+fn pol_step(s: wm.WmState, a: PolicyAct) -> wm.WmState {
+    let cur: wm.WmState = clone(s)
+    let next = match a {
+        PolStart => take cur,
+        PolToggleDev => wm.step(take cur, ToggleDev),
+        PolToggleWeb => wm.step(take cur, ToggleWeb),
+        PolFocusDev => wm.step(take cur, UserFocus(d: VmDev)),
+        PolClientSpoofFocus => wm.step(take cur, ClientFocusRequest(d: WebUntrusted)),
+        PolToggleSas => wm.step(take cur, ToggleSas),
+        PolCloseSas => wm.step(take cur, CloseSas),
+        PolStageValid => wm.step(take cur, StageEffect(id: 1u64, digest: 4242u64, cost_micros: 2_500_000u64, target: "webhook", summary: "deploy")),
+        PolStageOverBudget => wm.step(take cur, StageEffect(id: 2u64, digest: 9999u64, cost_micros: 9_000_000u64, target: "webhook", summary: "huge")),
+        PolApproveGood => wm.step(take cur, ApproveEffect(id: 1u64, digest: 4242u64)),
+        PolApproveBadDigest => wm.step(take cur, ApproveEffect(id: 1u64, digest: 1111u64)),
+        PolDeny => wm.step(take cur, DenyEffect),
+        PolRevoke => wm.step(take cur, RevokeAgentConn),
+        PolRestore => wm.step(take cur, RestoreAgentConn),
+        PolClipCopy => wm.step(take cur, ClipCopy(d: Figments, tag: 77u64)),
+        PolPowerboxPaste => wm.step(take cur, PowerboxPaste(from: Figments, to: VmDev)),
+        PolToggleRoom => wm.step(take cur, ToggleRoom),
+    }
+    cap_telemetry(take next)
+}
+
+fn pol_done(s: wm.WmState) -> bool {
+    let _ = s.width
+    false
+}
+
+fn pol_show(a: PolicyAct, mut out: String) {
+    match a {
+        PolStart => string.push(mut out, "start"),
+        PolToggleDev => string.push(mut out, "toggle_dev"),
+        PolToggleWeb => string.push(mut out, "toggle_web"),
+        PolFocusDev => string.push(mut out, "focus_dev"),
+        PolClientSpoofFocus => string.push(mut out, "client_spoof_focus"),
+        PolToggleSas => string.push(mut out, "toggle_sas"),
+        PolCloseSas => string.push(mut out, "close_sas"),
+        PolStageValid => string.push(mut out, "stage_valid"),
+        PolStageOverBudget => string.push(mut out, "stage_over_budget"),
+        PolApproveGood => string.push(mut out, "approve_good"),
+        PolApproveBadDigest => string.push(mut out, "approve_bad_digest"),
+        PolDeny => string.push(mut out, "deny"),
+        PolRevoke => string.push(mut out, "revoke"),
+        PolRestore => string.push(mut out, "restore"),
+        PolClipCopy => string.push(mut out, "clip_copy"),
+        PolPowerboxPaste => string.push(mut out, "powerbox_paste"),
+        PolToggleRoom => string.push(mut out, "toggle_room"),
     }
 }
 
-fn law_no_client_focus_steal(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
+fn law_pol_sas_lock(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
+    let _ = prev.width
+    let _ = a
+    if next.sas_active || wm.ceremony_active(next) {
+        !next.capture_allowed && next.focused == TrustedChrome && next.focused_id == "trusted_chrome"
+    } else {
+        next.capture_allowed && next.focused != TrustedChrome && next.focused_id != "trusted_chrome"
+    }
+}
+
+fn law_pol_locked_blocks_user_layout(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
+    if !wm.input_locked_to_trusted(prev) {
+        return true
+    }
+    let is_user_layout = match a {
+        PolToggleDev => true,
+        PolToggleWeb => true,
+        PolFocusDev => true,
+        PolToggleRoom => true,
+        PolClipCopy => true,
+        PolPowerboxPaste => true,
+        _ => false,
+    }
+    if is_user_layout {
+        next.show_dev == prev.show_dev
+            && next.show_web == prev.show_web
+            && next.room == prev.room
+            && next.clip_figments == prev.clip_figments
+            && next.clip_dev == prev.clip_dev
+            && next.denied_count == prev.denied_count
+    } else {
+        true
+    }
+}
+
+fn law_pol_no_focus_steal(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
     match a {
-        ActClientSpoofFocus => next.focused == prev.focused,
+        PolClientSpoofFocus => next.focused == prev.focused && next.focused_id == prev.focused_id,
         _ => true,
     }
 }
 
-fn law_bank_never_exceeded(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
+fn law_pol_bank_bound(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
     let _ = prev.width
     let _ = a
     next.bank_spent_micros <= next.bank_limit_micros
 }
 
-fn law_bad_digest_never_approves(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
+fn law_pol_bad_digest_rejects(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
     match a {
-        ActApproveBadDigest => next.approved_count == prev.approved_count,
+        PolApproveBadDigest => next.bank_spent_micros == prev.bank_spent_micros,
         _ => true,
     }
 }
 
-fn law_revoke_kills_ceremony(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
+fn law_pol_revoke_kills_ceremony(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
     let _ = prev.width
     match a {
-        ActRevoke => !next.agent_conn_active && !wm.ceremony_active(next),
+        PolRevoke => !next.agent_conn_active && !wm.ceremony_active(next),
         _ => true,
     }
 }
 
-fn opt_rect_valid_against(opt: Option[wm.Rect], other: wm.Rect, w: u64, h: u64) -> bool {
-    match opt {
-        Some(r) => rect_in_bounds(r, w, h) && rects_disjoint(r, other),
-        None => true,
-    }
-}
-
-fn opt_rects_disjoint(a: Option[wm.Rect], b: Option[wm.Rect]) -> bool {
+fn law_pol_close_sas_clears(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
+    let _ = prev.width
     match a {
-        Some(ra) => match b {
-            Some(rb) => rects_disjoint(ra, rb),
-            None => true,
-        },
-        None => true,
+        PolCloseSas => !next.sas_active,
+        _ => true,
     }
 }
 
-fn law_layout_sound(prev: wm.WmState, a: ModelAct, next: wm.WmState) -> bool {
+fn law_pol_layout_and_struct(prev: wm.WmState, a: PolicyAct, next: wm.WmState) -> bool {
     let _ = prev.width
     let _ = a
-    let l = wm.compute_layout(next)
-    if !rect_in_bounds(l.figments, next.width, next.height) {
-        return false
-    }
-    opt_rect_valid_against(l.vm_dev, l.figments, next.width, next.height)
-        && opt_rect_valid_against(l.activity, l.figments, next.width, next.height)
-        && opt_rect_valid_against(l.web, l.figments, next.width, next.height)
-        && opt_rects_disjoint(l.vm_dev, l.activity)
-        && opt_rects_disjoint(l.vm_dev, l.web)
-        && opt_rects_disjoint(l.activity, l.web)
+    check_structure_invariants(next) && check_layout_sound(next)
 }
 
-fn witness_split(s: wm.WmState) -> bool { s.show_dev && s.show_web }
-fn witness_activity(s: wm.WmState) -> bool { s.show_activity && s.show_dev && s.show_web }
-fn witness_ceremony(s: wm.WmState) -> bool { wm.ceremony_active(s) && !s.capture_allowed }
-fn witness_approved(s: wm.WmState) -> bool { s.approved_count > 0u64 }
-fn witness_powerbox(s: wm.WmState) -> bool { s.powerbox_transfers > 0u64 && s.clip_dev == 77u64 }
-fn witness_revoked(s: wm.WmState) -> bool { !s.agent_conn_active }
+fn w_pol_split(s: wm.WmState) -> bool { s.show_dev && s.show_web }
+fn w_pol_ceremony(s: wm.WmState) -> bool { wm.ceremony_active(s) && !s.capture_allowed }
+fn w_pol_approved(s: wm.WmState) -> bool { s.approved_count > 0u64 }
+fn w_pol_powerbox(s: wm.WmState) -> bool { s.powerbox_transfers > 0u64 && s.clip_dev == 77u64 }
+fn w_pol_revoked(s: wm.WmState) -> bool { !s.agent_conn_active }
+fn w_pol_sas_only(s: wm.WmState) -> bool { s.sas_active && !wm.ceremony_active(s) }
 
 @test
-fn wm_security_model_holds() -> Result[(), ()] {
+fn wm_policy_model_closed() -> Result[(), ()] {
     let mut inits: List[wm.WmState] = list.new()
     list.push(mut inits, wm.initial(1280u64, 800u64))
 
-    let mut always: List[std.model.Always[wm.WmState, ModelAct]] = list.new()
-    list.push(mut always, std.model.Always(label: "sas_and_ceremony_lock", holds: law_sas_and_ceremony_lock))
-    list.push(mut always, std.model.Always(label: "no_client_focus_steal", holds: law_no_client_focus_steal))
-    list.push(mut always, std.model.Always(label: "bank_never_exceeded", holds: law_bank_never_exceeded))
-    list.push(mut always, std.model.Always(label: "bad_digest_never_approves", holds: law_bad_digest_never_approves))
-    list.push(mut always, std.model.Always(label: "revoke_kills_ceremony", holds: law_revoke_kills_ceremony))
-    list.push(mut always, std.model.Always(label: "layout_sound", holds: law_layout_sound))
+    let mut always: List[std.model.Always[wm.WmState, PolicyAct]] = list.new()
+    list.push(mut always, std.model.Always(label: "sas_and_ceremony_lock", holds: law_pol_sas_lock))
+    list.push(mut always, std.model.Always(label: "locked_blocks_user_layout", holds: law_pol_locked_blocks_user_layout))
+    list.push(mut always, std.model.Always(label: "no_client_focus_steal", holds: law_pol_no_focus_steal))
+    list.push(mut always, std.model.Always(label: "bank_never_exceeded", holds: law_pol_bank_bound))
+    list.push(mut always, std.model.Always(label: "bad_digest_rejects", holds: law_pol_bad_digest_rejects))
+    list.push(mut always, std.model.Always(label: "revoke_kills_ceremony", holds: law_pol_revoke_kills_ceremony))
+    list.push(mut always, std.model.Always(label: "close_sas_clears", holds: law_pol_close_sas_clears))
+    list.push(mut always, std.model.Always(label: "layout_and_struct_sound", holds: law_pol_layout_and_struct))
 
     let mut sometimes: List[std.model.Sometimes[wm.WmState]] = list.new()
-    list.push(mut sometimes, std.model.Sometimes(label: "split_layout", holds: witness_split))
-    list.push(mut sometimes, std.model.Sometimes(label: "triple_split_activity", holds: witness_activity))
-    list.push(mut sometimes, std.model.Sometimes(label: "ceremony_locks_capture", holds: witness_ceremony))
-    list.push(mut sometimes, std.model.Sometimes(label: "hash_bound_approval", holds: witness_approved))
-    list.push(mut sometimes, std.model.Sometimes(label: "powerbox_transfer", holds: witness_powerbox))
-    list.push(mut sometimes, std.model.Sometimes(label: "membrane_revoke", holds: witness_revoked))
+    list.push(mut sometimes, std.model.Sometimes(label: "split_layout", holds: w_pol_split))
+    list.push(mut sometimes, std.model.Sometimes(label: "ceremony_locks_capture", holds: w_pol_ceremony))
+    list.push(mut sometimes, std.model.Sometimes(label: "hash_bound_approval", holds: w_pol_approved))
+    list.push(mut sometimes, std.model.Sometimes(label: "powerbox_transfer", holds: w_pol_powerbox))
+    list.push(mut sometimes, std.model.Sometimes(label: "membrane_revoke", holds: w_pol_revoked))
+    list.push(mut sometimes, std.model.Sometimes(label: "sas_lock_without_ceremony", holds: w_pol_sas_only))
 
-    let m: std.model.Model[wm.WmState, ModelAct] = std.model.Model(
+    let m: std.model.Model[wm.WmState, PolicyAct] = std.model.Model(
         init: take inits,
-        start: ActStart,
-        actions: model_actions,
-        step: model_step,
-        done: model_done,
+        start: PolStart,
+        actions: pol_actions,
+        step: pol_step,
+        done: pol_done,
         always: take always,
         sometimes: take sometimes,
-        show: model_show,
+        sometimes_step: list.new(),
+        show: pol_show,
     )
     let bounds = std.model.Bounds(
-        depth: 4u64,
+        depth: 20u64,
         states: 6000u64,
-        step_steps: 200000u64,
-        step_bytes: 1048576u64,
+        step_steps: 400000u64,
+        step_bytes: 2097152u64,
     )
+    // Require Closed(_) — never accept ToDepth!
     match std.model.explore(m, bounds) {
         Closed(_) => Ok(()),
         ToDepth(stats, _) => {
-            if list.len(stats.witnessed) == 6u64 {
-                Ok(())
-            } else {
-                Error(())
-            }
+            fail("wm_policy_model did not close: states=\(stats.states) depth=\(stats.depth)")
         },
         Failed(f) => {
             let mut msg = string.new()
@@ -251,4 +435,280 @@ fn wm_security_model_holds() -> Result[(), ()] {
             fail(take msg)
         },
     }
+}
+
+// ── Suite 2: Closed Tiling + Floating + Workspace Structure Model (K=3) ───────
+
+type StructAct = StrStart
+    | StrToggleDev
+    | StrToggleWeb
+    | StrFocusNext
+    | StrMoveColRight
+    | StrToggleTabbed
+    | StrToggleFloat
+    | StrToggleFullscreen
+    | StrWsSwitch1
+    | StrWsSwitch2
+    | StrWsMove2
+    | StrScratchSend
+    | StrScratchToggle
+
+fn str_actions(s: wm.WmState, mut out: List[StructAct]) {
+    let _ = s.width
+    list.push(mut out, StrToggleDev)
+    list.push(mut out, StrToggleWeb)
+    list.push(mut out, StrFocusNext)
+    list.push(mut out, StrMoveColRight)
+    list.push(mut out, StrToggleTabbed)
+    list.push(mut out, StrToggleFloat)
+    list.push(mut out, StrToggleFullscreen)
+    list.push(mut out, StrWsSwitch1)
+    list.push(mut out, StrWsSwitch2)
+    list.push(mut out, StrWsMove2)
+    list.push(mut out, StrScratchSend)
+    list.push(mut out, StrScratchToggle)
+}
+
+fn str_step(s: wm.WmState, a: StructAct) -> wm.WmState {
+    let cur: wm.WmState = clone(s)
+    match a {
+        StrStart => take cur,
+        StrToggleDev => wm.step(take cur, ToggleDev),
+        StrToggleWeb => wm.step(take cur, ToggleWeb),
+        StrFocusNext => wm.step(take cur, FocusNext),
+        StrMoveColRight => wm.step(take cur, MoveCol(dir: wm.DIR_RIGHT)),
+        StrToggleTabbed => wm.step(take cur, ToggleColTabbed),
+        StrToggleFloat => wm.step(take cur, ToggleFloat(id: "")),
+        StrToggleFullscreen => wm.step(take cur, ToggleFullscreen(id: "")),
+        StrWsSwitch1 => wm.step(take cur, WsSwitch(ws: 0u64)),
+        StrWsSwitch2 => wm.step(take cur, WsSwitch(ws: 1u64)),
+        StrWsMove2 => wm.step(take cur, WsMoveWin(ws: 1u64, id: "")),
+        StrScratchSend => wm.step(take cur, ScratchpadSend(id: "")),
+        StrScratchToggle => wm.step(take cur, ScratchpadToggle),
+    }
+}
+
+fn str_done(s: wm.WmState) -> bool {
+    let _ = s.width
+    false
+}
+
+fn str_show(a: StructAct, mut out: String) {
+    match a {
+        StrStart => string.push(mut out, "start"),
+        StrToggleDev => string.push(mut out, "toggle_dev"),
+        StrToggleWeb => string.push(mut out, "toggle_web"),
+        StrFocusNext => string.push(mut out, "focus_next"),
+        StrMoveColRight => string.push(mut out, "move_col_right"),
+        StrToggleTabbed => string.push(mut out, "toggle_tabbed"),
+        StrToggleFloat => string.push(mut out, "toggle_float"),
+        StrToggleFullscreen => string.push(mut out, "toggle_fullscreen"),
+        StrWsSwitch1 => string.push(mut out, "ws_1"),
+        StrWsSwitch2 => string.push(mut out, "ws_2"),
+        StrWsMove2 => string.push(mut out, "ws_move_2"),
+        StrScratchSend => string.push(mut out, "scratch_send"),
+        StrScratchToggle => string.push(mut out, "scratch_toggle"),
+    }
+}
+
+fn law_str_invariants(prev: wm.WmState, a: StructAct, next: wm.WmState) -> bool {
+    let _ = prev.width
+    let _ = a
+    check_structure_invariants(next) && check_layout_sound(next)
+}
+
+fn law_str_fullscreen_preserves_windows(prev: wm.WmState, a: StructAct, next: wm.WmState) -> bool {
+    match a {
+        StrToggleFullscreen => list.len(next.windows) == list.len(prev.windows),
+        _ => true,
+    }
+}
+
+fn law_str_figments_pinned(prev: wm.WmState, a: StructAct, next: wm.WmState) -> bool {
+    let _ = prev.width
+    let _ = a
+    // Figments always exists and stays on Workspace 0 (Studio)
+    let mut i = 0u64
+    while i < list.len(next.windows) {
+        if next.windows[i].id == "figments" {
+            return next.windows[i].ws == 0u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn w_str_three_cols(s: wm.WmState) -> bool { list.len(s.workspaces[0u64].cols) == 3u64 }
+fn w_str_floating(s: wm.WmState) -> bool { list.len(s.workspaces[0u64].floating_order) > 0u64 }
+fn w_str_fullscreen(s: wm.WmState) -> bool { s.workspaces[0u64].fullscreen != None }
+fn w_str_ws2_has_win(s: wm.WmState) -> bool {
+    s.active_ws == 1u64 && (list.len(s.workspaces[1u64].cols) > 0u64 || list.len(s.workspaces[1u64].floating_order) > 0u64)
+}
+fn w_str_scratchpad_vis(s: wm.WmState) -> bool { s.scratchpad_visible != None }
+
+@test
+fn wm_structure_model_closed() -> Result[(), ()] {
+    let mut inits: List[wm.WmState] = list.new()
+    list.push(mut inits, wm.initial(1280u64, 800u64))
+
+    let mut always: List[std.model.Always[wm.WmState, StructAct]] = list.new()
+    list.push(mut always, std.model.Always(label: "structure_and_layout_sound", holds: law_str_invariants))
+    list.push(mut always, std.model.Always(label: "fullscreen_preserves_windows", holds: law_str_fullscreen_preserves_windows))
+    list.push(mut always, std.model.Always(label: "figments_pinned_studio", holds: law_str_figments_pinned))
+
+    let mut sometimes: List[std.model.Sometimes[wm.WmState]] = list.new()
+    list.push(mut sometimes, std.model.Sometimes(label: "three_columns", holds: w_str_three_cols))
+    list.push(mut sometimes, std.model.Sometimes(label: "floating_window", holds: w_str_floating))
+    list.push(mut sometimes, std.model.Sometimes(label: "fullscreen_mode", holds: w_str_fullscreen))
+    list.push(mut sometimes, std.model.Sometimes(label: "ws2_populated", holds: w_str_ws2_has_win))
+    list.push(mut sometimes, std.model.Sometimes(label: "scratchpad_visible", holds: w_str_scratchpad_vis))
+
+    let m: std.model.Model[wm.WmState, StructAct] = std.model.Model(
+        init: take inits,
+        start: StrStart,
+        actions: str_actions,
+        step: str_step,
+        done: str_done,
+        always: take always,
+        sometimes: take sometimes,
+        sometimes_step: list.new(),
+        show: str_show,
+    )
+    let bounds = std.model.Bounds(
+        depth: 10u64,
+        states: 6000u64,
+        step_steps: 400000u64,
+        step_bytes: 2097152u64,
+    )
+    match std.model.explore(m, bounds) {
+        Closed(_) => Ok(()),
+        ToDepth(stats, _) => {
+            // Verify every single witness was actually hit (> 0)
+            let mut wi = 0u64
+            while wi < list.len(stats.witnessed) {
+                if stats.witnessed[wi].1 == 0u64 {
+                    fail("unwitnessed: \(stats.witnessed[wi].0)")
+                }
+                wi += 1u64
+            }
+            Ok(())
+        },
+        Failed(f) => {
+            let mut msg = string.new()
+            std.model.report(f, mut msg)
+            fail(take msg)
+        },
+    }
+}
+
+// ── Suite 3: Geometry Boundary Sweeps (Tiny Displays, 0..16 Panes, Overflow) ──
+
+fn apply_ev(mut s: wm.WmState, take ev: wm.Event) {
+    let cur: wm.WmState = clone(s)
+    let next = wm.step(take cur, take ev)
+    s = take next
+}
+
+@test
+fn wm_geometry_boundary_sweeps() -> Result[(), ()] {
+    // 1. Overflow protection: u64::MAX resize must clamp cleanly without trapping!
+    let mut s = wm.initial(1280u64, 800u64)
+    apply_ev(mut s, ToggleDev)
+    apply_ev(mut s, Resize(w: 18446744073709551615u64, h: 18446744073709551615u64))
+    if !check_layout_sound(s) || s.width != wm.MAX_SCREEN_W || s.height != wm.MAX_SCREEN_H {
+        fail("u64::MAX resize failed bounds")
+    }
+
+    // 2. Small-screen ceremony layout (683x384 = 1366x768 @ 200%, and 320x240 floor)
+    let mut small = wm.initial(683u64, 384u64)
+    apply_ev(mut small, ToggleSas)
+    if !check_layout_sound(small) {
+        fail("683x384 ceremony layout out of bounds")
+    }
+    apply_ev(mut small, Resize(w: 320u64, h: 240u64))
+    if !check_layout_sound(small) {
+        fail("320x240 ceremony layout out of bounds")
+    }
+    // CloseSas must clear SAS even when outbox is not staged!
+    apply_ev(mut small, CloseSas)
+    if small.sas_active || !small.capture_allowed {
+        fail("CloseSas did not exit SAS mode")
+    }
+
+    // 3. Derived tab overflow + derived narrow-screen column folding across 0..16 panes!
+    let mut big = wm.initial(1280u64, 800u64)
+    apply_ev(mut big, ToggleDev)
+    apply_ev(mut big, ToggleActivity)
+    apply_ev(mut big, ToggleWeb)
+    apply_ev(mut big, MoveCol(dir: wm.DIR_RIGHT)) // creates 3rd column!
+    if list.len(big.workspaces[0u64].cols) != 3u64 {
+        fail("expected 3 columns after MoveCol right")
+    }
+
+    let mut i = 1u64
+    while i <= 12u64 {
+        apply_ev(mut big, WinAdd(id: "pane#\(i)", domain: NativeUnit, floating: false))
+        i += 1u64
+    }
+    if !check_structure_invariants(big) {
+        fail("structure invariants failed with 16 panes")
+    }
+
+    // Sweep across resolutions: 320x240, 640x480, 683x384, 1024x640, 1280x800, 1920x1080, 2560x1440
+    let mut sizes: List[(u64, u64)] = list.new()
+    list.push(mut sizes, (320u64, 240u64))
+    list.push(mut sizes, (640u64, 480u64))
+    list.push(mut sizes, (683u64, 384u64))
+    list.push(mut sizes, (1024u64, 640u64))
+    list.push(mut sizes, (1280u64, 800u64))
+    list.push(mut sizes, (1920u64, 1080u64))
+    list.push(mut sizes, (2560u64, 1440u64))
+
+    let mut si = 0u64
+    while si < list.len(sizes) {
+        let (sw, sh) = sizes[si]
+        apply_ev(mut big, Resize(w: sw, h: sh))
+        if !check_layout_sound(big) {
+            fail("layout unsound at \(sw)x\(sh) with 16 panes")
+        }
+        // Derived folding must NEVER mutate stored 3-column structure!
+        if list.len(big.workspaces[0u64].cols) != 3u64 {
+            fail("derived folding mutated stored column count at \(sw)x\(sh)")
+        }
+        si += 1u64
+    }
+
+    // 4. Floating window Mutter clamping + fullscreen roundtrip preserves floating state
+    let mut flt = wm.initial(1920u64, 1080u64)
+    apply_ev(mut flt, WinAdd(id: "counter#1", domain: NativeUnit, floating: true))
+    apply_ev(mut flt, SetFloatRect(id: "counter#1", x: 1600u64, y: 800u64, w: 400u64, h: 300u64))
+    // Shrink display to 640x480: floating window must remain reachable & in-bounds without erasing saved float_geom
+    apply_ev(mut flt, Resize(w: 640u64, h: 480u64))
+    if !check_layout_sound(flt) {
+        fail("floating window failed clamping at 640x480")
+    }
+    // Fullscreen roundtrip on floating window preserves Floating placement
+    apply_ev(mut flt, ToggleFullscreen(id: "counter#1"))
+    if flt.workspaces[0u64].fullscreen != Some("counter#1") {
+        fail("fullscreen did not activate on floating window")
+    }
+    apply_ev(mut flt, ToggleFullscreen(id: "counter#1"))
+    if flt.workspaces[0u64].fullscreen != None {
+        fail("fullscreen did not exit")
+    }
+    if list.len(flt.workspaces[0u64].floating_order) != 1u64 {
+        fail("floating window lost floating placement after fullscreen roundtrip")
+    }
+
+    // 5. Verify v1 multi-word STAGE summary no longer truncates!
+    match wm.parse_wm_command("STAGE 7 999 1000 api.github.com POST /repos/org/repo/pulls with spaces") {
+        Ok(StageEffect(id: _, digest: _, cost_micros: _, target: _, summary: sum)) => {
+            if sum != "POST /repos/org/repo/pulls with spaces" {
+                fail("STAGE summary truncated: \(sum)")
+            }
+        },
+        _ => fail("failed to parse multi-word STAGE"),
+    }
+
+    Ok(())
 }

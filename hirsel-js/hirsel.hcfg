@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "local/hirsel_js",
+    version: "1.0.0",
+    charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("js", Published(
+            package: "figments.dev/js",
+            major: 1,
+            root: "sha256:ccd86e3e3f2d069e048fbada714c3c8b534f1314c7b3c14731d32c1ffcbaa40c",
+            locator: Archive("js-1.hpkg"),
+            authority: [],
+        )),
+    ],
+    build: Some(Build(root_limit: Some(134217728))),
+    program: Some(Program(
+        grants: Some([Stdin, Stdout]),
+    )),
+    tests: None,
+)
