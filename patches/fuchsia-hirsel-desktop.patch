@@ -1,3 +1,16 @@
+diff --git a/boards/arm64/BUILD.gn b/boards/arm64/BUILD.gn
+index eb14bcbdc37..fc0419a6cff 100644
+--- a/boards/arm64/BUILD.gn
++++ b/boards/arm64/BUILD.gn
+@@ -35,6 +35,8 @@ board_input_bundle("main_bundle") {
+         "//src/power/power-manager/node_config/base_node_config.json5"
+   }
+ 
++  base_packages = [ "//src/graphics/drivers/gfxstream-vulkan" ]
++
+   drivers = [
+     {
+       package_target = "//src/devices/block/drivers/nvme:package"
 diff --git a/build/BUILD.gn b/build/BUILD.gn
 index 846aa1dc25c..d3cd2083787 100644
 --- a/build/BUILD.gn
@@ -42,6 +55,32 @@ index 135cb5b6ff7..4839a101048 100644
      "//products/microfuchsia",
      "//products/minimal",
      "//products/terminal",
+diff --git a/sdk/fidl/fuchsia.gpu.virtio/virtio.fidl b/sdk/fidl/fuchsia.gpu.virtio/virtio.fidl
+index 3c4a3e15873..6dfd132b0d8 100644
+--- a/sdk/fidl/fuchsia.gpu.virtio/virtio.fidl
++++ b/sdk/fidl/fuchsia.gpu.virtio/virtio.fidl
+@@ -22,6 +22,18 @@ closed protocol GpuControl {
+     }) -> (struct {
+         response vector<uint8>:MAX;
+     }) error zx.Status;
++
++    /// Returns a duplicate handle to the PCI host-visible shared-memory BAR VMO
++    /// (VIRTIO_PCI_CAP_SHARED_MEMORY_CFG), if advertised by the virtio-gpu device.
++    strict GetSharedMemoryVmo() -> (resource struct {
++        vmo zx.Handle:VMO;
++    }) error zx.Status;
++
++    /// Returns a duplicate handle to the virtio-gpu PCI BTI so msd-virtio-gpu can
++    /// pin guest-backed blob VMOs for scatter-gather transfer commands.
++    strict GetBti() -> (resource struct {
++        bti zx.Handle:BTI;
++    }) error zx.Status;
+ };
+ 
+ service Service {
+diff --git a/src/connectivity/policy/netcfg/config/netcfg_default.json5 b/src/connectivity/policy/netcfg/config/netcfg_default.json5
+old mode 100644
+new mode 100755
 diff --git a/src/devices/block/drivers/ahci/meta/ahci.dml b/src/devices/block/drivers/ahci/meta/ahci.dml
 index 048e2c6a879..7e09b7fb2eb 100644
 --- a/src/devices/block/drivers/ahci/meta/ahci.dml
@@ -498,6 +537,453 @@ index b4b0732d31b..c1ffd59cd4f 100644
      deps = ["//src/fonts/collections:small-open-fonts-collection"],
  )
  # LINT.ThenChange(BUILD.gn)
+diff --git a/src/graphics/bin/vulkan_loader/app.cc b/src/graphics/bin/vulkan_loader/app.cc
+index 37c87c77595..7d4363cfa75 100644
+--- a/src/graphics/bin/vulkan_loader/app.cc
++++ b/src/graphics/bin/vulkan_loader/app.cc
+@@ -322,10 +322,10 @@ void LoaderApp::NotifyIcdsChangedOnMainThread() {
+     have_icd |= device->icd_list().UpdateCurrentComponent();
+   }
+ 
+-  // We load Lavapipe only if all devices have failed to load an ICD;
+-  // otherwise, we don't load Lavapipe because we aren't controlling the order that physical
+-  // devices are enumerated to clients, and some clients just choose the first device.
+-  if (!have_icd && !lavapipe_added_ && allow_lavapipe_icd_) {
++  // Keep Lavapipe available as a fallback ICD after hardware/virtio ICDs finish loading so
++  // clients (e.g. Scenic) can prefer a hardware physical device when it has all required
++  // extensions and fall back cleanly to Lavapipe otherwise.
++  if (!lavapipe_added_ && allow_lavapipe_icd_) {
+     for (auto& device : devices_) {
+       if (!device->icd_list().AllIcdsFinishedOrFailed()) {
+         // Wait for ICD components to finish loading.
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/display-engine.cc b/src/graphics/display/drivers/virtio-gpu-display/cpp/display-engine.cc
+index f735f4882bc..54748ceb69d 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/display-engine.cc
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/display-engine.cc
+@@ -77,7 +77,7 @@ constexpr display::Mode ToDisplayMode(const display::DisplayTiming& timing) {
+ 
+ constexpr auto kSupportedPixelFormats = std::to_array<display::PixelFormat>(
+     {display::PixelFormat::kB8G8R8A8, display::PixelFormat::kR8G8B8A8});
+-constexpr uint32_t kRefreshRateHz = 30;
++constexpr uint32_t kRefreshRateHz = 60;
+ constexpr display::DisplayId kDisplayId(1);
+ constexpr display::ModeId kDisplayModeId(1);
+ 
+@@ -393,6 +393,8 @@ void DisplayEngine::virtio_gpu_flusher() {
+   fdf::info("VirtioGpuFlusher use_blob: {}", use_blob);
+ 
+   uint32_t displayed_framebuffer_resource_id_ = virtio_abi::kInvalidResourceId;
++  bool pending_flush = false;
++  uint32_t idle_ticks = 0;
+ 
+   zx_instant_mono_t next_deadline = zx_clock_get_monotonic();
+   zx_instant_mono_t period = ZX_SEC(1) / kRefreshRateHz;
+@@ -400,11 +402,13 @@ void DisplayEngine::virtio_gpu_flusher() {
+     zx_nanosleep(next_deadline);
+ 
+     bool fb_change;
++    bool stamp_change;
+     virtio_abi::ResourceFormat resource_format;
+     uint32_t stride;
+     {
+       fbl::AutoLock al(&flush_lock_);
+       fb_change = displayed_framebuffer_resource_id_ != latest_framebuffer_resource_id_;
++      stamp_change = displayed_config_stamp_ != latest_config_stamp_;
+       displayed_framebuffer_resource_id_ = latest_framebuffer_resource_id_;
+       resource_format = latest_framebuffer_resource_format_;
+       stride = latest_framebuffer_stride_;
+@@ -434,7 +438,14 @@ void DisplayEngine::virtio_gpu_flusher() {
+       }
+     }
+ 
+-    if (displayed_framebuffer_resource_id_) {
++    if (fb_change || stamp_change) {
++      pending_flush = true;
++    }
++
++    // Skip redundant full-framebuffer host copies when the displayed config has
++    // not changed, keeping a 2 Hz heartbeat for single-buffered clients.
++    const bool needs_flush = pending_flush || (++idle_ticks >= kRefreshRateHz / 2);
++    if (displayed_framebuffer_resource_id_ && needs_flush) {
+       if (!use_blob) {
+         zx::result<> transfer_result = gpu_device_->TransferToHost2D(
+             displayed_framebuffer_resource_id_, current_display_.scanout_info.geometry.width,
+@@ -452,6 +463,8 @@ void DisplayEngine::virtio_gpu_flusher() {
+         fdf::error("Failed to flush resource: {}", flush_result);
+         continue;
+       }
++      pending_flush = false;
++      idle_ticks = 0;
+     }
+ 
+     {
+@@ -462,6 +475,10 @@ void DisplayEngine::virtio_gpu_flusher() {
+       }
+     }
+     next_deadline = zx_time_add_duration(next_deadline, period);
++    const zx_instant_mono_t now = zx_clock_get_monotonic();
++    if (next_deadline < now) {
++      next_deadline = now;
++    }
+   }
+ }
+ 
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.cc b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.cc
+index db1a2514b9f..3adaaa6170f 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.cc
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.cc
+@@ -43,4 +43,22 @@ void GpuControlServer::SendHardwareCommand(
+                               std::move(callback));
+ }
+ 
++void GpuControlServer::GetSharedMemoryVmo(GetSharedMemoryVmoCompleter::Sync& completer) {
++  zx::result<zx::vmo> result = owner_->GetSharedMemoryVmo();
++  if (result.is_error()) {
++    completer.ReplyError(result.status_value());
++    return;
++  }
++  completer.ReplySuccess(std::move(result.value()));
++}
++
++void GpuControlServer::GetBti(GetBtiCompleter::Sync& completer) {
++  zx::result<zx::bti> result = owner_->GetBti();
++  if (result.is_error()) {
++    completer.ReplyError(result.status_value());
++    return;
++  }
++  completer.ReplySuccess(std::move(result.value()));
++}
++
+ }  // namespace virtio_display
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.h b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.h
+index c24a5bb0f06..f26cf8c97f6 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.h
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-control-server.h
+@@ -7,6 +7,7 @@
+ 
+ #include <fidl/fuchsia.gpu.virtio/cpp/wire.h>
+ #include <lib/async/dispatcher.h>
++#include <lib/zx/bti.h>
+ #include <lib/zx/result.h>
+ #include <lib/zx/vmo.h>
+ 
+@@ -22,6 +23,8 @@ class GpuControlServer : public fidl::WireServer<fuchsia_gpu_virtio::GpuControl>
+    public:
+     virtual void SendHardwareCommand(std::span<uint8_t> request,
+                                      std::function<void(std::span<uint8_t>)> callback) = 0;
++    virtual zx::result<zx::vmo> GetSharedMemoryVmo() = 0;
++    virtual zx::result<zx::bti> GetBti() = 0;
+   };
+ 
+   GpuControlServer(Owner* device_accessor, size_t capability_set_limit);
+@@ -37,6 +40,8 @@ class GpuControlServer : public fidl::WireServer<fuchsia_gpu_virtio::GpuControl>
+   void GetCapabilitySetLimit(GetCapabilitySetLimitCompleter::Sync& completer) override;
+   void SendHardwareCommand(fuchsia_gpu_virtio::wire::GpuControlSendHardwareCommandRequest* request,
+                            SendHardwareCommandCompleter::Sync& completer) override;
++  void GetSharedMemoryVmo(GetSharedMemoryVmoCompleter::Sync& completer) override;
++  void GetBti(GetBtiCompleter::Sync& completer) override;
+ 
+   Owner* owner() { return owner_; }
+ 
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.cc b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.cc
+index d0e3e74421f..f4e8a3aa9f4 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.cc
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.cc
+@@ -185,6 +185,14 @@ void GpuDeviceDriver::SendHardwareCommand(std::span<uint8_t> request,
+                                                                               std::move(callback));
+ }
+ 
++zx::result<zx::vmo> GpuDeviceDriver::GetSharedMemoryVmo() {
++  return display_engine_->pci_device().DuplicateSharedMemoryVmo();
++}
++
++zx::result<zx::bti> GpuDeviceDriver::GetBti() {
++  return display_engine_->pci_device().DuplicateBti();
++}
++
+ }  // namespace virtio_display
+ 
+ FUCHSIA_DRIVER_EXPORT2(virtio_display::GpuDeviceDriver);
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.h b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.h
+index 3e3f3d7b008..5bc5c5d7554 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.h
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/gpu-device-driver.h
+@@ -43,6 +43,8 @@ class GpuDeviceDriver : public fdf::DriverBase2, public GpuControlServer::Owner
+   // GpuControlServer::DeviceAccessor interface.
+   void SendHardwareCommand(std::span<uint8_t> request,
+                            std::function<void(std::span<uint8_t>)> callback) override;
++  zx::result<zx::vmo> GetSharedMemoryVmo() override;
++  zx::result<zx::bti> GetBti() override;
+ 
+  private:
+   // Resource initialization that is not suitable for the constructor.
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.cc b/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.cc
+index 18072588777..c5339f8a249 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.cc
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.cc
+@@ -25,13 +25,23 @@ namespace virtio_display {
+ // static
+ zx::result<std::unique_ptr<VirtioPciDevice>> VirtioPciDevice::Create(
+     zx::bti bti, std::unique_ptr<virtio::Backend> backend) {
+-  // controlq setup.
++  // controlq setup: allocate 64 KiB physically contiguous buffer for 3D / blob commands.
++  constexpr size_t kControlQueueBufferPoolSize = 65536;
+   zx::vmo virtio_control_queue_buffer_pool_vmo;
+-  zx_status_t status = zx::vmo::create(zx_system_get_page_size(), /*options=*/0,
+-                                       &virtio_control_queue_buffer_pool_vmo);
+-  if (status != ZX_OK) {
+-    fdf::error("Failed to allocate virtqueue controlq buffers VMO: {}", zx::make_result(status));
+-    return zx::error(status);
++  uint32_t control_pin_options = ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE;
++  zx_status_t status = zx::vmo::create_contiguous(bti, kControlQueueBufferPoolSize, /*alignment_log2=*/0,
++                                                  &virtio_control_queue_buffer_pool_vmo);
++  if (status == ZX_OK) {
++    control_pin_options |= ZX_BTI_CONTIGUOUS;
++  } else {
++    fdf::warn("create_contiguous(64K) for controlq failed ({}), falling back to 1 page",
++              zx::make_result(status));
++    status = zx::vmo::create(zx_system_get_page_size(), /*options=*/0,
++                             &virtio_control_queue_buffer_pool_vmo);
++    if (status != ZX_OK) {
++      fdf::error("Failed to allocate virtqueue controlq buffers VMO: {}", zx::make_result(status));
++      return zx::error(status);
++    }
+   }
+ 
+   uint64_t virtio_control_queue_buffer_pool_size;
+@@ -44,7 +54,7 @@ zx::result<std::unique_ptr<VirtioPciDevice>> VirtioPciDevice::Create(
+   // Commit backing store and get the physical address.
+   zx_paddr_t virtio_control_queue_buffer_pool_physical_address;
+   zx::pmt virtio_control_queue_buffer_pool_pin;
+-  status = bti.pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, virtio_control_queue_buffer_pool_vmo,
++  status = bti.pin(control_pin_options, virtio_control_queue_buffer_pool_vmo,
+                    /*offset=*/0, virtio_control_queue_buffer_pool_size,
+                    &virtio_control_queue_buffer_pool_physical_address, 1,
+                    &virtio_control_queue_buffer_pool_pin);
+@@ -213,15 +223,23 @@ zx_status_t VirtioPciDevice::Init() {
+ 
+   virtio_abi::GpuDeviceFeatures::Flags driver_supported_features =
+       virtio_abi::GpuDeviceFeatures::kVirtioVersion1;
++  if ((device_supported_features & virtio_abi::GpuDeviceFeatures::kGpuVirGl) != 0) {
++    driver_supported_features |= virtio_abi::GpuDeviceFeatures::kGpuVirGl;
++  }
+   if ((device_supported_features & virtio_abi::GpuDeviceFeatures::kGpuEdid) != 0) {
+     driver_supported_features |= virtio_abi::GpuDeviceFeatures::kGpuEdid;
+   }
+   if ((device_supported_features & virtio_abi::GpuDeviceFeatures::kGpuResourceBlob) != 0) {
+     driver_supported_features |= virtio_abi::GpuDeviceFeatures::kGpuResourceBlob;
+   }
++  if ((device_supported_features & virtio_abi::GpuDeviceFeatures::kGpuMultipleContexts) != 0) {
++    driver_supported_features |= virtio_abi::GpuDeviceFeatures::kGpuMultipleContexts;
++  }
+ 
+   DriverFeaturesAck(driver_supported_features);
+   features_ = driver_supported_features;
++  fdf::info("GPU negotiated features: 0x{:016x}, capability_set_limit: {}", features_,
++            capability_set_limit_);
+ 
+   zx_status_t status = DeviceStatusFeaturesOk();
+   if (status != ZX_OK) {
+@@ -229,6 +247,21 @@ zx_status_t VirtioPciDevice::Init() {
+     return status;
+   }
+ 
++  zx::vmo shm_vmo;
++  zx_status_t shm_status = backend_->GetSharedMemoryVmo(&shm_vmo);
++  if (shm_status == ZX_OK && shm_vmo.is_valid()) {
++    uint64_t shm_size = 0;
++    shm_vmo.get_size(&shm_size);
++    // Host-visible virtio-gpu blobs are Normal coherent RAM on Apple Silicon HVF
++    // (and required for arm64 atomics / unaligned memcpy on gfxstream ASG rings).
++    zx_status_t cache_status = shm_vmo.set_cache_policy(ZX_CACHE_POLICY_CACHED);
++    fdf::info("Virtio-GPU shared-memory BAR VMO: {} bytes ({} MiB), cache_policy=CACHED status={}",
++              shm_size, shm_size / (1024 * 1024), zx::make_result(cache_status));
++    shared_memory_vmo_ = std::move(shm_vmo);
++  } else {
++    fdf::info("Virtio-GPU shared-memory BAR not available ({})", zx::make_result(shm_status));
++  }
++
+   // Allocate the control virtqueue.
+   fbl::AutoLock virtio_control_queue_lock(&virtio_control_queue_mutex_);
+   // virtio14 5.7.2 "Virtqueues": 0 controlq.
+@@ -319,6 +352,7 @@ void VirtioPciDevice::VirtioControlqBufferUsedByDevice(uint32_t used_descriptor_
+       //   The list of variables to be signaled would not need to be plumbed
+       //   across methods.
+       virtio_control_queue_request_response_->written_length = chain_written_length;
++      virtio_control_queue_request_response_->completed = true;
+       virtio_control_queue_buffer_used_signal_.Signal();
+     }
+ 
+@@ -375,9 +409,36 @@ void VirtioPciDevice::VirtioCursorqBufferUsedByDevice(uint32_t used_descriptor_i
+   }
+ }
+ 
++zx::result<zx::vmo> VirtioPciDevice::DuplicateSharedMemoryVmo() const {
++  if (!shared_memory_vmo_.is_valid()) {
++    return zx::error(ZX_ERR_NOT_SUPPORTED);
++  }
++  zx::vmo dup;
++  zx_status_t status = shared_memory_vmo_.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
++  if (status != ZX_OK) {
++    return zx::error(status);
++  }
++  return zx::ok(std::move(dup));
++}
++
++zx::result<zx::bti> VirtioPciDevice::DuplicateBti() const {
++  if (!bti_.is_valid()) {
++    return zx::error(ZX_ERR_NOT_SUPPORTED);
++  }
++  zx::bti dup;
++  zx_status_t status = bti_.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup);
++  if (status != ZX_OK) {
++    return zx::error(status);
++  }
++  return zx::ok(std::move(dup));
++}
++
+ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
+     std::span<const uint8_t> request, std::function<void(std::span<uint8_t>)> callback) {
+   const size_t request_size = request.size();
++  ZX_ASSERT_MSG(request_size < virtio_control_queue_buffer_pool_.size(),
++                "controlq request size %zu exceeds pool size %zu", request_size,
++                virtio_control_queue_buffer_pool_.size());
+   const size_t max_response_size = virtio_control_queue_buffer_pool_.size() - request_size;
+ 
+   // Request/response exchanges are fully serialized.
+@@ -412,7 +473,7 @@ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
+   vring_desc* const request_descriptor =
+       virtio_control_queue_.AllocDescChain(/*count=*/2, &request_descriptor_index);
+   ZX_ASSERT(request_descriptor);
+-  virtio_control_queue_request_response_ = {request_descriptor_index, 0};
++  virtio_control_queue_request_response_ = {request_descriptor_index, 0, false};
+ 
+   std::span<uint8_t> request_span = virtio_control_queue_buffer_pool_.subspan(0, request_size);
+   std::memcpy(request_span.data(), request.data(), request_size);
+@@ -427,9 +488,12 @@ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
+       virtio_control_queue_.DescFromIndex(request_descriptor->next);
+   ZX_ASSERT(response_descriptor);
+ 
+-  std::span<uint8_t> response_span =
+-      virtio_control_queue_buffer_pool_.subspan(request_size, max_response_size);
+-  std::fill(response_span.begin(), response_span.end(), 0);
++  // Only zero the response header bytes (the device overwrites `written_length` bytes).
++  // Zeroing the entire 64 KiB pool on every high-frequency 3D submit wastes GB/s under the lock.
++  const size_t zero_len = std::min(max_response_size, sizeof(virtio_abi::ControlHeader));
++  std::span<uint8_t> response_header_span =
++      virtio_control_queue_buffer_pool_.subspan(request_size, zero_len);
++  std::fill(response_header_span.begin(), response_header_span.end(), 0);
+ 
+   const zx_paddr_t response_physical_address = request_physical_address + request_size;
+   response_descriptor->addr = response_physical_address;
+@@ -442,7 +506,9 @@ void VirtioPciDevice::ExchangeControlqVariableLengthRequestResponse(
+   virtio_control_queue_.SubmitChain(request_descriptor_index);
+   virtio_control_queue_.Kick();
+ 
+-  virtio_control_queue_buffer_used_signal_.Wait(&virtio_control_queue_mutex_);
++  while (!virtio_control_queue_request_response_->completed) {
++    virtio_control_queue_buffer_used_signal_.Wait(&virtio_control_queue_mutex_);
++  }
+ 
+   ZX_ASSERT(virtio_control_queue_request_response_.has_value());
+   auto written_length = virtio_control_queue_request_response_->written_length;
+diff --git a/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.h b/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.h
+index 16aaed5f897..141533cdefc 100644
+--- a/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.h
++++ b/src/graphics/display/drivers/virtio-gpu-display/cpp/virtio-pci-device.h
+@@ -71,6 +71,12 @@ class VirtioPciDevice : public virtio::Device {
+   // Must only be called after Init() succeeds.
+   uint64_t Features() const { return features_; }
+ 
++  // Returns a duplicate of the PCI shared-memory BAR VMO (hostmem), if present.
++  zx::result<zx::vmo> DuplicateSharedMemoryVmo() const;
++
++  // Returns a duplicate of the virtio-gpu PCI BTI.
++  zx::result<zx::bti> DuplicateBti() const;
++
+   // Synchronous request/response exchange on the main `controlq` virtqueue.
+   void ExchangeControlqVariableLengthRequestResponse(
+       std::span<const uint8_t> request, std::function<void(std::span<uint8_t>)> callback);
+@@ -94,13 +100,13 @@ class VirtioPciDevice : public virtio::Device {
+   // pending. While this behavior is observable, it is not part of the API. The
+   // implementation may be evolved to issue concurrent requests in the future.
+   template <typename ResponseType, typename RequestType>
+-  const ResponseType& ExchangeControlqRequestResponse(const RequestType& request);
++  ResponseType ExchangeControlqRequestResponse(const RequestType& request);
+ 
+   // See ExchangeControlqRequestResponse() above; this method is functionally
+   // the same, except it manages synchronous request/response exchange on the
+   // `cursorq` virtqueue.
+   template <typename ResponseType, typename RequestType>
+-  const ResponseType& ExchangeCursorqRequestResponse(const RequestType& request);
++  ResponseType ExchangeCursorqRequestResponse(const RequestType& request);
+ 
+   // virtio::Device
+   zx_status_t Init() override;
+@@ -157,6 +163,7 @@ class VirtioPciDevice : public virtio::Device {
+   struct RequestResponse {
+     uint16_t request_index;
+     uint32_t written_length;
++    bool completed = false;
+   };
+   // nullopt iff no ExchangeControlqRequestResponse() is in progress.
+   std::optional<RequestResponse> virtio_control_queue_request_response_
+@@ -208,6 +215,9 @@ class VirtioPciDevice : public virtio::Device {
+   // The span's data is modified by the driver and by the virtio device.
+   const std::span<uint8_t> virtio_cursor_queue_buffer_pool_;
+ 
++  // Host-visible PCI shared-memory BAR VMO (VIRTIO_PCI_CAP_SHARED_MEMORY_CFG), if present.
++  zx::vmo shared_memory_vmo_;
++
+   // The number of capability sets supported by the virtio device.
+   size_t capability_set_limit_ = {};
+ 
+@@ -216,23 +226,23 @@ class VirtioPciDevice : public virtio::Device {
+ };
+ 
+ template <typename ResponseType, typename RequestType>
+-const ResponseType& VirtioPciDevice::ExchangeControlqRequestResponse(const RequestType& request) {
++ResponseType VirtioPciDevice::ExchangeControlqRequestResponse(const RequestType& request) {
+   static constexpr size_t request_size = sizeof(RequestType);
+-  ResponseType* response_ptr = nullptr;
++  ResponseType response;
+ 
+-  auto callback = [&response_ptr](std::span<uint8_t> response_bytes) {
++  auto callback = [&response](std::span<uint8_t> response_bytes) {
+     static constexpr size_t response_size = sizeof(ResponseType);
+     ZX_ASSERT(response_bytes.size() == response_size);
+-    response_ptr = reinterpret_cast<ResponseType*>(response_bytes.data());
++    std::memcpy(&response, response_bytes.data(), response_size);
+   };
+ 
+   ExchangeControlqVariableLengthRequestResponse(
+       std::span(reinterpret_cast<const uint8_t*>(&request), request_size), std::move(callback));
+-  return *response_ptr;
++  return response;
+ }
+ 
+ template <typename ResponseType, typename RequestType>
+-const ResponseType& VirtioPciDevice::ExchangeCursorqRequestResponse(const RequestType& request) {
++ResponseType VirtioPciDevice::ExchangeCursorqRequestResponse(const RequestType& request) {
+   static constexpr size_t request_size = sizeof(RequestType);
+   static constexpr size_t response_size = sizeof(ResponseType);
+   fdf::trace("Sending {}-byte request, expecting {}-byte response", request_size, response_size);
+@@ -300,9 +310,13 @@ const ResponseType& VirtioPciDevice::ExchangeCursorqRequestResponse(const Reques
+   virtio_cursor_queue_.SubmitChain(request_descriptor_index);
+   virtio_cursor_queue_.Kick();
+ 
+-  virtio_cursor_queue_buffer_used_signal_.Wait(&virtio_cursor_queue_mutex_);
++  while (virtio_cursor_queue_request_index_.has_value()) {
++    virtio_cursor_queue_buffer_used_signal_.Wait(&virtio_cursor_queue_mutex_);
++  }
+ 
+-  return *reinterpret_cast<ResponseType*>(response_span.data());
++  ResponseType response;
++  std::memcpy(&response, response_span.data(), response_size);
++  return response;
+ }
+ 
+ }  // namespace virtio_display
 diff --git a/src/graphics/display/lib/framebuffer-display/framebuffer-display.cc b/src/graphics/display/lib/framebuffer-display/framebuffer-display.cc
 index f7d105ff04b..1b51f3cdd17 100644
 --- a/src/graphics/display/lib/framebuffer-display/framebuffer-display.cc
@@ -566,6 +1052,1302 @@ index dc42cf62936..eea2f9288b9 100644
      return framebuffer_mmio.take_error();
    }
  
+diff --git a/src/graphics/drivers/gfxstream-vulkan/BUILD.gn b/src/graphics/drivers/gfxstream-vulkan/BUILD.gn
+index d59042391f1..facc931e1b6 100644
+--- a/src/graphics/drivers/gfxstream-vulkan/BUILD.gn
++++ b/src/graphics/drivers/gfxstream-vulkan/BUILD.gn
+@@ -4,8 +4,6 @@
+ 
+ import("//build/components.gni")
+ 
+-assert(target_cpu == "x64", "gfxstream is only for x64")
+-
+ resource("vulkan_metadata") {
+   sources = [ "metadata.json" ]
+   outputs = [ "data/metadata.json" ]
+diff --git a/src/graphics/drivers/gfxstream-vulkan/metadata.json b/src/graphics/drivers/gfxstream-vulkan/metadata.json
+old mode 100644
+new mode 100755
+diff --git a/src/graphics/drivers/msd-virtio-gpu/BUILD.gn b/src/graphics/drivers/msd-virtio-gpu/BUILD.gn
+index df79b38f796..de52e70d07d 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/BUILD.gn
++++ b/src/graphics/drivers/msd-virtio-gpu/BUILD.gn
+@@ -7,7 +7,7 @@ import("//build/drivers.gni")
+ 
+ fuchsia_driver_dml("msd-virtio-gpu-dml") {
+   dml = "meta/msd-virtio-gpu.dml"
+-  driver_name = "msd-virtio-gpu"
++  driver_name = "msd_virtio"
+ }
+ 
+ fuchsia_driver_package("msd-virtio-gpu") {
+@@ -21,7 +21,7 @@ fuchsia_driver_component("msd-virtio-driver-component") {
+ }
+ 
+ driver_bind_rules("msd-virtio-bind") {
+-  bind_output = "msd-virtio-gpu.bindbc"
++  bind_output = "msd_virtio.bindbc"
+   dml_label = ":msd-virtio-gpu-dml"
+   deps = [ "//src/devices/bind/fuchsia" ]
+ }
+diff --git a/src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h b/src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h
+index d0e63e4fef8..467440eb19f 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h
++++ b/src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h
+@@ -6,13 +6,82 @@
+ #define MAGMA_VIRTIO_GPU_DEFS_H
+ 
+ #include <lib/magma/magma_common_defs.h>
++#include <stdint.h>
+ 
+ #define MAGMA_VENDOR_VERSION_VIRTIO 1
+ 
++// Mandatory alignment (bytes) for host-visible virtio-gpu blobs and BAR offsets
++// (matches Apple Silicon HVF 16 KiB host page size).
++#define MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT 16384u
++
+ enum MagmaVirtioGpuQuery {
+   // Bits 32..47 indicate the capset id (from virtio spec), bits 48..63 indicate the version.
+   // Returns buffer result.
+   kMagmaVirtioGpuQueryCapset = MAGMA_QUERY_VENDOR_PARAM_0 + 10000,
++  // Returns the host-visible PCI shared-memory BAR size in bytes (0 if unavailable).
++  kMagmaVirtioGpuQueryHostVisibleSize = MAGMA_QUERY_VENDOR_PARAM_0 + 10001,
++};
++
++enum MagmaVirtioGpuCommandOp : uint32_t {
++  // Prepares metadata for the immediately following magma_connection_create_buffer2()
++  // call with MAGMA_BUFFER_FLAG_REMOTE_ALLOCATION.
++  kMagmaVirtioCmdPrepareBlob = 1,
++  // Executes a VIRTIO_GPU_CMD_SUBMIT_3D command on the context.
++  kMagmaVirtioCmdSubmit3D = 2,
++  // Executes VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D on a guest-backed resource.
++  kMagmaVirtioCmdTransferToHost3D = 3,
++  // Executes VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D on a guest-backed resource.
++  kMagmaVirtioCmdTransferFromHost3D = 4,
++};
++
++// Flags for MagmaVirtioSubmit3DCmd::hdr.flags.
++#define MAGMA_VIRTIO_SUBMIT_FLAG_RING_IDX (1u << 0)
++#define MAGMA_VIRTIO_SUBMIT_FLAG_FENCE (1u << 1)
++
++struct MagmaVirtioCmdHeader {
++  uint32_t op;
++  uint32_t flags;
++};
++
++struct MagmaVirtioPrepareBlobCmd {
++  struct MagmaVirtioCmdHeader hdr;
++  uint32_t blob_mem;    // virtio_abi::BlobMem (1=guest, 2=host3d, 3=host3d+guest)
++  uint32_t blob_flags;  // virtio_abi::BlobFlags (1=mappable, 2=shareable, 4=cross_device)
++  uint64_t blob_id;
++  uint64_t size;
++};
++
++// Followed immediately in the inline command buffer by `cmd_size` bytes of 3D command data.
++struct MagmaVirtioSubmit3DCmd {
++  struct MagmaVirtioCmdHeader hdr;
++  uint32_t ring_idx;
++  uint32_t cmd_size;
++};
++
++struct MagmaVirtioTransfer3DCmd {
++  struct MagmaVirtioCmdHeader hdr;
++  uint32_t resource_id;
++  uint32_t x;
++  uint32_t y;
++  uint32_t z;
++  uint32_t w;
++  uint32_t h;
++  uint32_t d;
++  uint64_t offset;
++  uint32_t level;
++  uint32_t stride;
++  uint32_t layer_stride;
++};
++
++// Notification pushed on the Magma notification channel inside MsdCreateBuffer() so the
++// client receives the virtio-gpu resource_id allocated for `object_id`.
++#define MAGMA_VIRTIO_BLOB_CREATED_MAGIC 0x56475055u  // 'VGPU'
++
++struct MagmaVirtioBlobCreatedNotification {
++  uint32_t magic;
++  uint32_t resource_id;
++  uint64_t object_id;
++  uint64_t size;
+ };
+ 
+ #endif  // MAGMA_VIRTIO_GPU_DEFS_H
+diff --git a/src/graphics/drivers/msd-virtio-gpu/meta/msd-virtio-gpu.dml b/src/graphics/drivers/msd-virtio-gpu/meta/msd-virtio-gpu.dml
+index 1a152111851..2ff47a3d6d9 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/meta/msd-virtio-gpu.dml
++++ b/src/graphics/drivers/msd-virtio-gpu/meta/msd-virtio-gpu.dml
+@@ -2,8 +2,11 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ {
+-    name: "msd-virtio-gpu",
+-    include: [ "driver_component/driver.shard.cml" ],
++    name: "msd_virtio",
++    include: [
++        "driver_component/driver.shard.cml",
++        "//src/graphics/drivers/msd-virtio-gpu/meta/msd_virtio.shard.cml",
++    ],
+     program: {
+         binary: "driver/msd-virtio.so",
+         colocate: "true",
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.cc b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.cc
+index 354b2e5d5a6..d2cff22319c 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.cc
++++ b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.cc
+@@ -5,24 +5,699 @@
+ #include "msd_virtio_device.h"
+ 
+ #include <lib/magma/util/macros.h>
++#include <zircon/syscalls.h>
+ 
++#include <algorithm>
++#include <cstring>
++
++#include "msd_virtio_driver.h"
+ #include "src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h"
+ #include "src/graphics/lib/virtio/virtio-abi.h"
+ 
+-MsdVirtioDevice::MsdVirtioDevice(VirtioGpuControl* control) : control_(control) {}
++namespace {
++
++constexpr uint32_t kVirtgpuCapsetGfxstreamVulkan = 3;
++
++uint64_t AlignUp(uint64_t value, uint64_t alignment) {
++  if (alignment <= 1) {
++    return value;
++  }
++  return (value + alignment - 1) & ~(alignment - 1);
++}
++
++struct VulkanCapsetPrefix {
++  uint32_t protocol_version;
++  uint32_t ring_size;
++  uint32_t buffer_size;
++  uint32_t color_buffer_memory_index;
++  uint32_t deferred_mapping;
++  uint32_t blob_alignment;
++  uint32_t no_render_control_enc;
++  uint32_t always_blob;
++  uint32_t external_sync;
++};
++
++}  // namespace
++
++void HostMemAllocator::Init(uint64_t total_size, uint64_t alignment) {
++  std::lock_guard lock(mutex_);
++  alignment_ = std::max<uint64_t>(alignment, MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT);
++  total_size_ = total_size & ~(alignment_ - 1);
++  free_ranges_.clear();
++  if (total_size_ > 0) {
++    free_ranges_.emplace_back(0, total_size_);
++  }
++}
++
++std::optional<uint64_t> HostMemAllocator::Allocate(uint64_t size) {
++  std::lock_guard lock(mutex_);
++  uint64_t aligned = AlignUp(std::max<uint64_t>(size, alignment_), alignment_);
++  for (auto it = free_ranges_.begin(); it != free_ranges_.end(); ++it) {
++    if (it->second >= aligned) {
++      uint64_t offset = it->first;
++      if (it->second == aligned) {
++        free_ranges_.erase(it);
++      } else {
++        it->first += aligned;
++        it->second -= aligned;
++      }
++      return offset;
++    }
++  }
++  return std::nullopt;
++}
++
++void HostMemAllocator::Free(uint64_t offset, uint64_t size) {
++  std::lock_guard lock(mutex_);
++  uint64_t aligned = AlignUp(std::max<uint64_t>(size, alignment_), alignment_);
++  if (aligned == 0) {
++    return;
++  }
++  auto it = free_ranges_.begin();
++  while (it != free_ranges_.end() && it->first < offset) {
++    ++it;
++  }
++  it = free_ranges_.insert(it, {offset, aligned});
++
++  // Coalesce with next range.
++  auto next = std::next(it);
++  if (next != free_ranges_.end() && it->first + it->second == next->first) {
++    it->second += next->second;
++    free_ranges_.erase(next);
++  }
++  // Coalesce with previous range.
++  if (it != free_ranges_.begin()) {
++    auto prev = std::prev(it);
++    if (prev->first + prev->second == it->first) {
++      prev->second += it->second;
++      free_ranges_.erase(it);
++    }
++  }
++}
++
++class MsdVirtioConnection;
++
++class MsdVirtioContext : public msd::Context {
++ public:
++  MsdVirtioContext(MsdVirtioConnection* connection, MsdVirtioDevice* device, uint32_t virtio_ctx_id)
++      : connection_(connection), device_(device), virtio_ctx_id_(virtio_ctx_id) {}
++
++  ~MsdVirtioContext() override;
++
++  magma_status_t MsdExecuteInlineCommand(magma_inline_command_buffer* command,
++                                         msd::Semaphore** semaphores) override;
++
++  uint32_t virtio_ctx_id() const { return virtio_ctx_id_; }
++
++ private:
++  MsdVirtioConnection* connection_;
++  MsdVirtioDevice* device_;
++  uint32_t virtio_ctx_id_;
++};
++
++class MsdVirtioConnection : public msd::Connection {
++ public:
++  struct PendingBlobSpec {
++    uint32_t virtio_ctx_id = 0;
++    uint32_t blob_mem = static_cast<uint32_t>(virtio_abi::BlobMem::kHost3D);
++    uint32_t blob_flags = static_cast<uint32_t>(virtio_abi::BlobFlags::kUseMappable);
++    uint64_t blob_id = 0;
++    uint64_t size = 0;
++  };
++
++  struct ResourceRecord {
++    uint32_t resource_id = 0;
++    uint32_t virtio_ctx_id = 0;
++    uint32_t blob_mem = 0;
++    bool mapped = false;
++    uint64_t bar_offset = 0;
++    uint64_t alloc_size = 0;
++    zx::pmt guest_pmt;
++  };
++
++  explicit MsdVirtioConnection(MsdVirtioDevice* device) : device_(device) {}
++
++  ~MsdVirtioConnection() override {
++    for (auto& [obj_id, rec] : resources_) {
++      DestroyResource(rec);
++    }
++    resources_.clear();
++  }
++
++  void MsdSetNotificationCallback(msd::NotificationHandler* handler) override {
++    notification_handler_ = handler;
++  }
++
++  std::unique_ptr<msd::Context> MsdCreateContext() override {
++    return MsdCreateContext2(kVirtgpuCapsetGfxstreamVulkan);
++  }
++
++  std::unique_ptr<msd::Context> MsdCreateContext2(uint64_t priority) override {
++    uint32_t capset_id =
++        (priority == 0) ? kVirtgpuCapsetGfxstreamVulkan : static_cast<uint32_t>(priority & 0xFF);
++    uint32_t ctx_id = device_->AllocateContextId();
++
++    virtio_abi::CtxCreateCommand cmd = {};
++    cmd.header.type = virtio_abi::ControlType::kCtxCreateCommand;
++    cmd.header.context_id = ctx_id;
++    cmd.context_init = capset_id;
++    static constexpr char kDebugName[] = "fuchsia-gfxstream";
++    cmd.nlen = sizeof(kDebugName) - 1;
++    memcpy(cmd.debug_name, kDebugName, cmd.nlen);
++
++    auto status = device_->SendExpectEmpty(
++        cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd)));
++    if (status.is_error()) {
++      MAGMA_LOG(ERROR, "CTX_CREATE(ctx=%u, capset=%u) failed: %s", ctx_id, capset_id,
++                status.status_string());
++      return nullptr;
++    }
++
++    active_ctx_id_ = ctx_id;
++    MAGMA_LOG(INFO, "msd-virtio-gpu: created virtio context %u (capset_id=%u)", ctx_id, capset_id);
++    return std::make_unique<MsdVirtioContext>(this, device_, ctx_id);
++  }
++
++  void SetPendingBlob(const PendingBlobSpec& spec) { pending_blob_ = spec; }
++
++  magma_status_t MsdCreateBuffer(uint64_t size, uint64_t flags, uint64_t object_id,
++                                 zx::vmo* vmo_out) override {
++    PendingBlobSpec spec;
++    if (pending_blob_.has_value()) {
++      spec = *pending_blob_;
++      pending_blob_.reset();
++    } else {
++      spec.virtio_ctx_id = active_ctx_id_;
++      spec.blob_mem = static_cast<uint32_t>(virtio_abi::BlobMem::kHost3D);
++      spec.blob_flags = static_cast<uint32_t>(virtio_abi::BlobFlags::kUseMappable);
++      spec.blob_id = 0;
++      spec.size = size;
++    }
++    if (spec.virtio_ctx_id == 0) {
++      spec.virtio_ctx_id = active_ctx_id_;
++    }
++
++    const uint64_t alignment = device_->blob_alignment();
++    const uint64_t alloc_size = AlignUp(std::max(size, spec.size), alignment);
++    const uint32_t resource_id = device_->AllocateResourceId();
++
++    ResourceRecord rec = {
++        .resource_id = resource_id,
++        .virtio_ctx_id = spec.virtio_ctx_id,
++        .blob_mem = spec.blob_mem,
++        .mapped = false,
++        .bar_offset = 0,
++        .alloc_size = alloc_size,
++    };
++
++    zx::vmo out_vmo;
++
++    if (spec.blob_mem == static_cast<uint32_t>(virtio_abi::BlobMem::kHost3D)) {
++      virtio_abi::CreateBlobResourceHeader create_cmd = {};
++      create_cmd.header.type = virtio_abi::ControlType::kCreateBlobCommand;
++      create_cmd.header.context_id = spec.virtio_ctx_id;
++      create_cmd.resource_id = resource_id;
++      create_cmd.blob_mem = spec.blob_mem;
++      create_cmd.blob_flags = spec.blob_flags;
++      create_cmd.nr_entries = 0;
++      create_cmd.blob_id = spec.blob_id;
++      create_cmd.size = alloc_size;
++
++      auto create_res = device_->SendExpectEmpty(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&create_cmd), sizeof(create_cmd)));
++      if (create_res.is_error()) {
++        MAGMA_LOG(ERROR, "CREATE_BLOB(HOST3D res=%u blob_id=%lu size=%lu) failed: %s", resource_id,
++                  spec.blob_id, alloc_size, create_res.status_string());
++        return MAGMA_STATUS_INTERNAL_ERROR;
++      }
++
++      if (spec.virtio_ctx_id != 0) {
++        virtio_abi::CtxResourceCommand attach_cmd = {};
++        attach_cmd.header.type = virtio_abi::ControlType::kCtxAttachResourceCommand;
++        attach_cmd.header.context_id = spec.virtio_ctx_id;
++        attach_cmd.resource_id = resource_id;
++        auto attach_res = device_->SendExpectEmpty(
++            cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&attach_cmd), sizeof(attach_cmd)));
++        if (attach_res.is_error()) {
++          MAGMA_LOG(ERROR, "CTX_ATTACH_RESOURCE(ctx=%u res=%u) failed: %s", spec.virtio_ctx_id,
++                    resource_id, attach_res.status_string());
++          DestroyResource(rec);
++          return MAGMA_STATUS_INTERNAL_ERROR;
++        }
++      }
++
++      const bool wants_map =
++          (spec.blob_flags & static_cast<uint32_t>(virtio_abi::BlobFlags::kUseMappable)) != 0;
++      if (wants_map) {
++        if (!device_->shared_memory_vmo().is_valid()) {
++          MAGMA_LOG(ERROR, "Mappable HOST3D blob requested but shared-memory BAR unavailable");
++          DestroyResource(rec);
++          return MAGMA_STATUS_UNIMPLEMENTED;
++        }
++        auto offset_opt = device_->AllocateHostMem(alloc_size);
++        if (!offset_opt.has_value()) {
++          MAGMA_LOG(ERROR, "Out of host-visible BAR space for size=%lu", alloc_size);
++          DestroyResource(rec);
++          return MAGMA_STATUS_MEMORY_ERROR;
++        }
++        rec.bar_offset = *offset_opt;
++
++        virtio_abi::ResourceMapBlobCommand map_cmd = {};
++        map_cmd.header.type = virtio_abi::ControlType::kResourceMapBlobCommand;
++        map_cmd.header.context_id = spec.virtio_ctx_id;
++        map_cmd.resource_id = resource_id;
++        map_cmd.offset = rec.bar_offset;
++
++        auto map_res = device_->SendExpectMapInfo(
++            cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&map_cmd), sizeof(map_cmd)));
++        if (map_res.is_error()) {
++          MAGMA_LOG(ERROR, "RESOURCE_MAP_BLOB(res=%u offset=0x%lx size=%lu) failed: %s",
++                    resource_id, rec.bar_offset, alloc_size, map_res.status_string());
++          device_->FreeHostMem(rec.bar_offset, alloc_size);
++          DestroyResource(rec);
++          return MAGMA_STATUS_INTERNAL_ERROR;
++        }
++        rec.mapped = true;
++
++        zx_status_t slice_status = device_->shared_memory_vmo().create_child(
++            ZX_VMO_CHILD_SLICE, rec.bar_offset, alloc_size, &out_vmo);
++        if (slice_status != ZX_OK) {
++          MAGMA_LOG(ERROR, "shared_memory_vmo.create_child(offset=0x%lx size=%lu) failed: %d",
++                    rec.bar_offset, alloc_size, slice_status);
++          DestroyResource(rec);
++          return MAGMA_STATUS_MEMORY_ERROR;
++        }
++      } else {
++        zx_status_t vmo_status = zx::vmo::create(zx_system_get_page_size(), 0, &out_vmo);
++        if (vmo_status != ZX_OK) {
++          DestroyResource(rec);
++          return MAGMA_STATUS_MEMORY_ERROR;
++        }
++      }
++    } else {
++      // Guest-backed (kGuest or kHost3D_Guest): allocate RAM VMO, pin via BTI, coalesce runs.
++      if (!device_->bti().is_valid()) {
++        MAGMA_LOG(ERROR, "Guest-backed blob requested but BTI is unavailable");
++        return MAGMA_STATUS_INTERNAL_ERROR;
++      }
++      zx::vmo guest_vmo;
++      zx_status_t vmo_status = zx::vmo::create(alloc_size, 0, &guest_vmo);
++      if (vmo_status != ZX_OK) {
++        return MAGMA_STATUS_MEMORY_ERROR;
++      }
++
++      const size_t page_size = zx_system_get_page_size();
++      const size_t num_pages = alloc_size / page_size;
++      std::vector<zx_paddr_t> paddrs(num_pages);
++      zx_status_t pin_status =
++          device_->bti().pin(ZX_BTI_PERM_READ | ZX_BTI_PERM_WRITE, guest_vmo, /*offset=*/0,
++                             alloc_size, paddrs.data(), num_pages, &rec.guest_pmt);
++      if (pin_status != ZX_OK) {
++        MAGMA_LOG(ERROR, "bti.pin(size=%lu) failed: %d", alloc_size, pin_status);
++        return MAGMA_STATUS_MEMORY_ERROR;
++      }
++
++      std::vector<virtio_abi::MemoryEntry> entries;
++      entries.reserve(num_pages);
++      for (size_t i = 0; i < num_pages; ++i) {
++        if (!entries.empty() &&
++            entries.back().address + entries.back().length == paddrs[i] &&
++            entries.back().length <= UINT32_MAX - page_size) {
++          entries.back().length += static_cast<uint32_t>(page_size);
++        } else {
++          virtio_abi::MemoryEntry e = {};
++          e.address = paddrs[i];
++          e.length = static_cast<uint32_t>(page_size);
++          entries.push_back(e);
++        }
++      }
++
++      const size_t cmd_bytes =
++          sizeof(virtio_abi::CreateBlobResourceHeader) +
++          entries.size() * sizeof(virtio_abi::MemoryEntry);
++      std::vector<uint8_t> cmd_buf(cmd_bytes, 0);
++      auto* hdr = reinterpret_cast<virtio_abi::CreateBlobResourceHeader*>(cmd_buf.data());
++      hdr->header.type = virtio_abi::ControlType::kCreateBlobCommand;
++      hdr->header.context_id = spec.virtio_ctx_id;
++      hdr->resource_id = resource_id;
++      hdr->blob_mem = spec.blob_mem;
++      hdr->blob_flags = spec.blob_flags;
++      hdr->nr_entries = static_cast<uint32_t>(entries.size());
++      hdr->blob_id = spec.blob_id;
++      hdr->size = alloc_size;
++      memcpy(cmd_buf.data() + sizeof(virtio_abi::CreateBlobResourceHeader), entries.data(),
++             entries.size() * sizeof(virtio_abi::MemoryEntry));
++
++      auto create_res = device_->SendExpectEmpty(cpp20::span<uint8_t>(cmd_buf));
++      if (create_res.is_error()) {
++        MAGMA_LOG(ERROR, "CREATE_BLOB(GUEST res=%u entries=%zu size=%lu) failed: %s", resource_id,
++                  entries.size(), alloc_size, create_res.status_string());
++        rec.guest_pmt.unpin();
++        return MAGMA_STATUS_INTERNAL_ERROR;
++      }
++
++      if (spec.virtio_ctx_id != 0) {
++        virtio_abi::CtxResourceCommand attach_cmd = {};
++        attach_cmd.header.type = virtio_abi::ControlType::kCtxAttachResourceCommand;
++        attach_cmd.header.context_id = spec.virtio_ctx_id;
++        attach_cmd.resource_id = resource_id;
++        auto attach_res = device_->SendExpectEmpty(
++            cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&attach_cmd), sizeof(attach_cmd)));
++        if (attach_res.is_error()) {
++          DestroyResource(rec);
++          return MAGMA_STATUS_INTERNAL_ERROR;
++        }
++      }
++
++      out_vmo = std::move(guest_vmo);
++    }
++
++    resources_.emplace(object_id, std::move(rec));
++
++    if (notification_handler_) {
++      MagmaVirtioBlobCreatedNotification note = {
++          .magic = MAGMA_VIRTIO_BLOB_CREATED_MAGIC,
++          .resource_id = resource_id,
++          .object_id = object_id,
++          .size = alloc_size,
++      };
++      notification_handler_->NotificationChannelSend(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&note), sizeof(note)));
++    }
++
++    *vmo_out = std::move(out_vmo);
++    return MAGMA_STATUS_OK;
++  }
++
++  void DetachContextResources(uint32_t virtio_ctx_id) {
++    if (virtio_ctx_id == 0) {
++      return;
++    }
++    for (auto& [obj_id, rec] : resources_) {
++      if (rec.virtio_ctx_id == virtio_ctx_id && rec.resource_id != 0) {
++        virtio_abi::CtxResourceCommand detach_cmd = {};
++        detach_cmd.header.type = virtio_abi::ControlType::kCtxDetachResourceCommand;
++        detach_cmd.header.context_id = virtio_ctx_id;
++        detach_cmd.resource_id = rec.resource_id;
++        (void)device_->SendExpectEmpty(
++            cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&detach_cmd), sizeof(detach_cmd)));
++        rec.virtio_ctx_id = 0;
++      }
++    }
++  }
++
++  void MsdReleaseBuffer(msd::Buffer& buffer, bool shutting_down) override {
++    auto& virtio_buf = static_cast<MsdVirtioBuffer&>(buffer);
++    auto it = resources_.find(virtio_buf.object_id());
++    if (it == resources_.end()) {
++      return;
++    }
++    DestroyResource(it->second);
++    resources_.erase(it);
++  }
++
++ private:
++  void DestroyResource(ResourceRecord& rec) {
++    if (rec.mapped) {
++      virtio_abi::ResourceUnmapBlobCommand unmap_cmd = {};
++      unmap_cmd.header.type = virtio_abi::ControlType::kResourceUnmapBlobCommand;
++      unmap_cmd.header.context_id = rec.virtio_ctx_id;
++      unmap_cmd.resource_id = rec.resource_id;
++      (void)device_->SendExpectEmpty(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&unmap_cmd), sizeof(unmap_cmd)));
++      device_->FreeHostMem(rec.bar_offset, rec.alloc_size);
++      rec.mapped = false;
++    }
++    if (rec.virtio_ctx_id != 0 && rec.resource_id != 0) {
++      virtio_abi::CtxResourceCommand detach_cmd = {};
++      detach_cmd.header.type = virtio_abi::ControlType::kCtxDetachResourceCommand;
++      detach_cmd.header.context_id = rec.virtio_ctx_id;
++      detach_cmd.resource_id = rec.resource_id;
++      (void)device_->SendExpectEmpty(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&detach_cmd), sizeof(detach_cmd)));
++    }
++    if (rec.resource_id != 0) {
++      virtio_abi::DestroyResourceCommand unref_cmd = {};
++      unref_cmd.header.type = virtio_abi::ControlType::kDestroyResourceCommand;
++      unref_cmd.resource_id = rec.resource_id;
++      (void)device_->SendExpectEmpty(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&unref_cmd), sizeof(unref_cmd)));
++      rec.resource_id = 0;
++    }
++    if (rec.guest_pmt.is_valid()) {
++      rec.guest_pmt.unpin();
++    }
++  }
++
++  MsdVirtioDevice* device_;
++  msd::NotificationHandler* notification_handler_ = nullptr;
++  uint32_t active_ctx_id_ = 0;
++  std::optional<PendingBlobSpec> pending_blob_;
++  std::unordered_map<uint64_t, ResourceRecord> resources_;
++};
++
++MsdVirtioContext::~MsdVirtioContext() {
++  if (virtio_ctx_id_ != 0) {
++    if (connection_) {
++      connection_->DetachContextResources(virtio_ctx_id_);
++    }
++    virtio_abi::CtxDestroyCommand cmd = {};
++    cmd.header.type = virtio_abi::ControlType::kCtxDestroyCommand;
++    cmd.header.context_id = virtio_ctx_id_;
++    (void)device_->SendExpectEmpty(
++        cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&cmd), sizeof(cmd)));
++  }
++}
++
++magma_status_t MsdVirtioContext::MsdExecuteInlineCommand(magma_inline_command_buffer* command,
++                                                         msd::Semaphore** semaphores) {
++  if (!command || !command->data || command->size < sizeof(MagmaVirtioCmdHeader)) {
++    return MAGMA_STATUS_INVALID_ARGS;
++  }
++
++  const auto* base = reinterpret_cast<const MagmaVirtioCmdHeader*>(command->data);
++  switch (base->op) {
++    case kMagmaVirtioCmdPrepareBlob: {
++      if (command->size < sizeof(MagmaVirtioPrepareBlobCmd)) {
++        return MAGMA_STATUS_INVALID_ARGS;
++      }
++      const auto* cmd = reinterpret_cast<const MagmaVirtioPrepareBlobCmd*>(command->data);
++      connection_->SetPendingBlob({
++          .virtio_ctx_id = virtio_ctx_id_,
++          .blob_mem = cmd->blob_mem,
++          .blob_flags = cmd->blob_flags,
++          .blob_id = cmd->blob_id,
++          .size = cmd->size,
++      });
++      return MAGMA_STATUS_OK;
++    }
++
++    case kMagmaVirtioCmdSubmit3D: {
++      if (command->size < sizeof(MagmaVirtioSubmit3DCmd)) {
++        return MAGMA_STATUS_INVALID_ARGS;
++      }
++      const auto* cmd = reinterpret_cast<const MagmaVirtioSubmit3DCmd*>(command->data);
++      if (command->size < sizeof(MagmaVirtioSubmit3DCmd) + cmd->cmd_size) {
++        return MAGMA_STATUS_INVALID_ARGS;
++      }
++
++      std::vector<uint8_t> req(sizeof(virtio_abi::Submit3DCommandHeader) + cmd->cmd_size, 0);
++      auto* hdr = reinterpret_cast<virtio_abi::Submit3DCommandHeader*>(req.data());
++      hdr->header.type = virtio_abi::ControlType::kSubmit3DCommand;
++      hdr->header.context_id = virtio_ctx_id_;
++      if ((cmd->hdr.flags & MAGMA_VIRTIO_SUBMIT_FLAG_FENCE) != 0) {
++        hdr->header.flags |= virtio_abi::ControlHeader::kFence;
++        hdr->header.fence_id = device_->AllocateFenceId();
++      }
++      if ((cmd->hdr.flags & MAGMA_VIRTIO_SUBMIT_FLAG_RING_IDX) != 0) {
++        hdr->header.flags |= virtio_abi::ControlHeader::kRingIndex;
++        hdr->header.ring_index = static_cast<uint8_t>(cmd->ring_idx);
++      }
++      hdr->size = cmd->cmd_size;
++      if (cmd->cmd_size > 0) {
++        memcpy(req.data() + sizeof(virtio_abi::Submit3DCommandHeader),
++               reinterpret_cast<const uint8_t*>(command->data) + sizeof(MagmaVirtioSubmit3DCmd),
++               cmd->cmd_size);
++      }
++
++      auto res = device_->SendExpectEmpty(cpp20::span<uint8_t>(req));
++      if (res.is_error()) {
++        MAGMA_LOG(ERROR, "SUBMIT_3D(ctx=%u size=%u ring=%u) failed: %s", virtio_ctx_id_,
++                  cmd->cmd_size, cmd->ring_idx, res.status_string());
++        return MAGMA_STATUS_INTERNAL_ERROR;
++      }
++
++      for (uint32_t i = 0; i < command->semaphore_count; ++i) {
++        if (semaphores && semaphores[i]) {
++          static_cast<MsdVirtioSemaphore*>(semaphores[i])->Signal();
++        }
++      }
++      return MAGMA_STATUS_OK;
++    }
++
++    case kMagmaVirtioCmdTransferToHost3D:
++    case kMagmaVirtioCmdTransferFromHost3D: {
++      if (command->size < sizeof(MagmaVirtioTransfer3DCmd)) {
++        return MAGMA_STATUS_INVALID_ARGS;
++      }
++      const auto* cmd = reinterpret_cast<const MagmaVirtioTransfer3DCmd*>(command->data);
++      virtio_abi::Transfer3DCommand req = {};
++      req.header.type = (base->op == kMagmaVirtioCmdTransferToHost3D)
++                            ? virtio_abi::ControlType::kTransferToHost3DCommand
++                            : virtio_abi::ControlType::kTransferFromHost3DCommand;
++      req.header.context_id = virtio_ctx_id_;
++      req.header.flags = virtio_abi::ControlHeader::kFence;
++      req.header.fence_id = device_->AllocateFenceId();
++      req.box = {
++          .x = cmd->x,
++          .y = cmd->y,
++          .z = cmd->z,
++          .w = cmd->w,
++          .h = cmd->h,
++          .d = cmd->d ? cmd->d : 1u,
++      };
++      req.offset = cmd->offset;
++      req.resource_id = cmd->resource_id;
++      req.level = cmd->level;
++      req.stride = cmd->stride;
++      req.layer_stride = cmd->layer_stride;
++
++      auto res = device_->SendExpectEmpty(
++          cpp20::span<uint8_t>(reinterpret_cast<uint8_t*>(&req), sizeof(req)));
++      if (res.is_error()) {
++        MAGMA_LOG(ERROR, "TRANSFER_3D(op=%u res=%u) failed: %s", base->op, cmd->resource_id,
++                  res.status_string());
++        return MAGMA_STATUS_INTERNAL_ERROR;
++      }
++      return MAGMA_STATUS_OK;
++    }
++
++    default:
++      MAGMA_LOG(ERROR, "Unknown inline command op %u", base->op);
++      return MAGMA_STATUS_INVALID_ARGS;
++  }
++}
++
++MsdVirtioDevice::MsdVirtioDevice(VirtioGpuControl* control) : control_(control) {
++  auto shm_result = control_->GetSharedMemoryVmo();
++  if (shm_result.is_ok() && shm_result->is_valid()) {
++    shared_memory_vmo_ = std::move(shm_result.value());
++    shared_memory_vmo_.get_size(&shared_memory_size_);
++    host_mem_allocator_.Init(shared_memory_size_, MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT);
++    MAGMA_LOG(INFO, "msd-virtio-gpu: host-visible BAR ready (%lu bytes / %lu MiB, align=%u)",
++              shared_memory_size_, shared_memory_size_ / (1024 * 1024),
++              MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT);
++  } else {
++    MAGMA_LOG(INFO, "msd-virtio-gpu: host-visible BAR unavailable (%s)",
++              shm_result.status_string());
++  }
++
++  auto bti_result = control_->GetBti();
++  if (bti_result.is_ok() && bti_result->is_valid()) {
++    bti_ = std::move(bti_result.value());
++  }
++
++  auto capset_res = GetCapset(kVirtgpuCapsetGfxstreamVulkan, /*capset_version=*/0);
++  if (capset_res.is_ok()) {
++    has_gfxstream_capset_ = true;
++    uint64_t capset_vmo_size = 0;
++    capset_res->get_size(&capset_vmo_size);
++    VulkanCapsetPrefix cap = {};
++    if (capset_vmo_size >= sizeof(cap) &&
++        capset_res->read(&cap, /*offset=*/0, sizeof(cap)) == ZX_OK) {
++      blob_alignment_ =
++          std::max<uint64_t>(MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT, cap.blob_alignment);
++      if (shared_memory_size_ > 0) {
++        host_mem_allocator_.Init(shared_memory_size_, blob_alignment_);
++      }
++      MAGMA_LOG(INFO,
++                "msd-virtio-gpu: capset 3 (GFXSTREAM_VULKAN, %lu B): protocolVersion=%u "
++                "ringSize=%u bufferSize=%u colorBufferMemoryIndex=%u deferredMapping=%u "
++                "blobAlignment=%u (using %lu) noRenderControlEnc=%u alwaysBlob=%u externalSync=%u",
++                capset_vmo_size, cap.protocol_version, cap.ring_size, cap.buffer_size,
++                cap.color_buffer_memory_index, cap.deferred_mapping, cap.blob_alignment,
++                blob_alignment_, cap.no_render_control_enc, cap.always_blob, cap.external_sync);
++    } else {
++      MAGMA_LOG(INFO, "msd-virtio-gpu: capset 3 (GFXSTREAM_VULKAN) present (%lu bytes)",
++                capset_vmo_size);
++    }
++  } else {
++    MAGMA_LOG(INFO,
++              "msd-virtio-gpu: capset 3 (GFXSTREAM_VULKAN) not present (%s); 2D virtio-gpu only",
++              capset_res.status_string());
++  }
++}
++
++std::unique_ptr<msd::Connection> MsdVirtioDevice::MsdOpen(msd::msd_client_id_t client_id) {
++  return std::make_unique<MsdVirtioConnection>(this);
++}
+ 
+ magma_status_t MsdVirtioDevice::MsdGetIcdList(std::vector<msd::MsdIcdInfo>* icd_info_out) {
+-  MAGMA_DMESSAGE("MsdVirtioDevice::GetIcdList");
++  MAGMA_DMESSAGE("MsdVirtioDevice::GetIcdList (has_gfxstream=%d)", has_gfxstream_capset_);
+ 
+   icd_info_out->clear();
+-  icd_info_out->push_back({
+-      .component_url = "fuchsia-pkg://fuchsia.com/libvulkan_gfxstream#meta/vulkan.cm",
+-      .support_flags = msd::ICD_SUPPORT_FLAG_VULKAN,
+-  });
++  if (has_gfxstream_capset_) {
++    icd_info_out->push_back({
++        .component_url = "fuchsia-pkg://fuchsia.com/libvulkan_gfxstream#meta/vulkan.cm",
++        .support_flags = msd::ICD_SUPPORT_FLAG_VULKAN,
++    });
++  }
+ 
+   return MAGMA_STATUS_OK;
+ }
+ 
++zx::result<> MsdVirtioDevice::SendExpectEmpty(cpp20::span<uint8_t> request) {
++  virtio_abi::EmptyResponse response = {};
++  size_t response_size = 0;
++  auto callback = [&response, &response_size](cpp20::span<uint8_t> response_bytes) {
++    response_size = response_bytes.size();
++    if (response_bytes.size() >= sizeof(response)) {
++      memcpy(&response, response_bytes.data(), sizeof(response));
++    }
++  };
++  auto result = control_->SendHardwareCommand(request, callback);
++  if (result.is_error()) {
++    return result.take_error();
++  }
++  if (response_size < sizeof(response)) {
++    MAGMA_LOG(ERROR, "Short virtio response: %zu bytes", response_size);
++    return zx::error(ZX_ERR_IO);
++  }
++  if (response.header.type != virtio_abi::ControlType::kEmptyResponse) {
++    MAGMA_LOG(ERROR, "Unexpected virtio response: %s (0x%04x)",
++              ControlTypeToString(response.header.type),
++              static_cast<unsigned int>(response.header.type));
++    return zx::error(ZX_ERR_IO);
++  }
++  return zx::ok();
++}
++
++zx::result<uint32_t> MsdVirtioDevice::SendExpectMapInfo(cpp20::span<uint8_t> request) {
++  virtio_abi::MapInfoResponse response = {};
++  size_t response_size = 0;
++  auto callback = [&response, &response_size](cpp20::span<uint8_t> response_bytes) {
++    response_size = response_bytes.size();
++    if (response_bytes.size() >= sizeof(response)) {
++      memcpy(&response, response_bytes.data(), sizeof(response));
++    }
++  };
++  auto result = control_->SendHardwareCommand(request, callback);
++  if (result.is_error()) {
++    return result.take_error();
++  }
++  if (response_size < sizeof(response)) {
++    MAGMA_LOG(ERROR, "Short map_info response: %zu bytes", response_size);
++    return zx::error(ZX_ERR_IO);
++  }
++  if (response.header.type != virtio_abi::ControlType::kMapInfoResponse) {
++    MAGMA_LOG(ERROR, "Unexpected map_info response: %s (0x%04x)",
++              ControlTypeToString(response.header.type),
++              static_cast<unsigned int>(response.header.type));
++    return zx::error(ZX_ERR_IO);
++  }
++  return zx::ok(response.map_info);
++}
++
+ zx::result<zx::vmo> MsdVirtioDevice::GetCapset(uint32_t capset_id, uint32_t capset_version) {
+   uint64_t capset_count = control_->GetCapabilitySetLimit();
+   MAGMA_DMESSAGE("Got capset_count %lu", capset_count);
+@@ -92,8 +767,8 @@ zx::result<zx::vmo> MsdVirtioDevice::GetCapset(uint32_t capset_id, uint32_t caps
+     return zx::error(ZX_ERR_INTERNAL);
+   }
+ 
+-  if (response.size() < capset_size) {
+-    MAGMA_LOG(ERROR, "Capset response size %zd < expected capset size %u", response.size(),
++  if (response.size() < sizeof(virtio_abi::ControlHeader) + *capset_size) {
++    MAGMA_LOG(ERROR, "Capset response size %zd < expected header + capset size %u", response.size(),
+               *capset_size);
+     return zx::error(ZX_ERR_INTERNAL);
+   }
+@@ -121,7 +796,7 @@ magma_status_t MsdVirtioDevice::MsdQuery(uint64_t id, zx::vmo* result_buffer_out
+                                          uint64_t* result_out) {
+   MAGMA_DMESSAGE("MsdVirtioDevice::Query id %lu", id);
+ 
+-  // Upper bits may contain parameters
++  // Upper bits may contain parameters.
+   uint32_t query_id = id & 0xFFFFFFFF;
+   switch (query_id) {
+     case MAGMA_QUERY_VENDOR_ID: {
+@@ -133,9 +808,19 @@ magma_status_t MsdVirtioDevice::MsdQuery(uint64_t id, zx::vmo* result_buffer_out
+       break;
+     }
+ 
++    case kMagmaVirtioGpuQueryHostVisibleSize: {
++      if (result_out) {
++        *result_out = shared_memory_size_;
++      }
++      if (result_buffer_out) {
++        *result_buffer_out = zx::vmo();
++      }
++      break;
++    }
++
+     case kMagmaVirtioGpuQueryCapset: {
+       uint32_t capset_id = (id >> 32) & 0xFFFF;
+-      uint32_t capset_version = (id >> 24) & 0xFFFF;
++      uint32_t capset_version = (id >> 48) & 0xFFFF;
+ 
+       zx::result<zx::vmo> result = GetCapset(capset_id, capset_version);
+       if (result.is_error()) {
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.h b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.h
+index 846fa927d7e..19ecc968ab2 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.h
++++ b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_device.h
+@@ -6,24 +6,84 @@
+ #define MSD_VIRTIO_DEVICE_H
+ 
+ #include <lib/magma_service/msd.h>
++#include <lib/zx/bti.h>
++#include <lib/zx/pmt.h>
++#include <lib/zx/result.h>
+ #include <lib/zx/vmo.h>
+ 
++#include <atomic>
++#include <cstdint>
+ #include <memory>
++#include <mutex>
++#include <optional>
++#include <unordered_map>
++#include <utility>
++#include <vector>
+ 
++#include "src/graphics/drivers/msd-virtio-gpu/include/magma-virtio-gpu-defs.h"
+ #include "virtio_gpu_control.h"
+ 
++class HostMemAllocator {
++ public:
++  void Init(uint64_t total_size, uint64_t alignment = MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT);
++  std::optional<uint64_t> Allocate(uint64_t size);
++  void Free(uint64_t offset, uint64_t size);
++  uint64_t alignment() const { return alignment_; }
++  uint64_t total_size() const { return total_size_; }
++
++ private:
++  std::mutex mutex_;
++  uint64_t alignment_ = MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT;
++  uint64_t total_size_ = 0;
++  // Sorted, non-overlapping free [offset, length) intervals.
++  std::vector<std::pair<uint64_t, uint64_t>> free_ranges_;
++};
++
+ class MsdVirtioDevice : public msd::Device {
+  public:
+   explicit MsdVirtioDevice(VirtioGpuControl* control);
+ 
+   magma_status_t MsdQuery(uint64_t id, zx::vmo* result_buffer_out, uint64_t* result_out) override;
+   magma_status_t MsdGetIcdList(std::vector<msd::MsdIcdInfo>* icd_info_out) override;
++  std::unique_ptr<msd::Connection> MsdOpen(msd::msd_client_id_t client_id) override;
+ 
+   zx::result<zx::vmo> GetCapset(uint32_t capset_id, uint32_t capset_version);
+ 
++  // Helpers shared with MsdVirtioConnection / MsdVirtioContext.
++  VirtioGpuControl* control() const { return control_; }
++  const zx::vmo& shared_memory_vmo() const { return shared_memory_vmo_; }
++  uint64_t shared_memory_size() const { return shared_memory_size_; }
++  const zx::bti& bti() const { return bti_; }
++  uint64_t blob_alignment() const { return blob_alignment_; }
++
++  uint32_t AllocateResourceId() { return next_resource_id_.fetch_add(1); }
++  uint32_t AllocateContextId() { return next_context_id_.fetch_add(1); }
++  uint64_t AllocateFenceId() { return next_fence_id_.fetch_add(1); }
++
++  std::optional<uint64_t> AllocateHostMem(uint64_t size) {
++    return host_mem_allocator_.Allocate(size);
++  }
++  void FreeHostMem(uint64_t offset, uint64_t size) { host_mem_allocator_.Free(offset, size); }
++
++  zx::result<> SendExpectEmpty(cpp20::span<uint8_t> request);
++  zx::result<uint32_t> SendExpectMapInfo(cpp20::span<uint8_t> request);
++
+  private:
+   // Unowned.
+   VirtioGpuControl* control_;
++
++  zx::vmo shared_memory_vmo_;
++  uint64_t shared_memory_size_ = 0;
++  zx::bti bti_;
++  HostMemAllocator host_mem_allocator_;
++
++  bool has_gfxstream_capset_ = false;
++  uint64_t blob_alignment_ = MAGMA_VIRTIO_GPU_HOST_BLOB_ALIGNMENT;
++
++  // Disjoint from virtio-gpu-display scanout resource IDs (which start at 1).
++  std::atomic<uint32_t> next_resource_id_{0x10000};
++  std::atomic<uint32_t> next_context_id_{1};
++  std::atomic<uint64_t> next_fence_id_{1};
+ };
+ 
+ #endif  // MSD_VIRTIO_DEVICE_H
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.cc b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.cc
+index e858cc760d2..4acf61bd8ff 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.cc
++++ b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.cc
+@@ -12,6 +12,18 @@ std::unique_ptr<msd::Device> MsdVirtioDriver::MsdCreateDevice(msd::DeviceHandle*
+   return std::make_unique<MsdVirtioDevice>(static_cast<VirtioGpuControl*>(device_handle));
+ }
+ 
++std::unique_ptr<msd::Buffer> MsdVirtioDriver::MsdImportBuffer(zx::vmo vmo, uint64_t client_id) {
++  return std::make_unique<MsdVirtioBuffer>(std::move(vmo), client_id);
++}
++
++magma_status_t MsdVirtioDriver::MsdImportSemaphore(zx::handle handle, uint64_t client_id,
++                                                   uint64_t flags,
++                                                   std::unique_ptr<msd::Semaphore>* out) {
++  zx::event event(handle.release());
++  *out = std::make_unique<MsdVirtioSemaphore>(std::move(event), client_id);
++  return MAGMA_STATUS_OK;
++}
++
+ // static
+ std::unique_ptr<msd::Driver> msd::Driver::MsdCreate() {
+   return std::make_unique<MsdVirtioDriver>();
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.h b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.h
+index 9e1c7d174e3..e038b3bf029 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.h
++++ b/src/graphics/drivers/msd-virtio-gpu/src/msd_virtio_driver.h
+@@ -6,13 +6,43 @@
+ #define MSD_VIRTIO_DRIVER_H
+ 
+ #include <lib/magma_service/msd.h>
++#include <lib/zx/event.h>
++#include <lib/zx/vmo.h>
+ 
+ #include <memory>
+ 
++class MsdVirtioBuffer : public msd::Buffer {
++ public:
++  MsdVirtioBuffer(zx::vmo vmo, uint64_t object_id) : vmo_(std::move(vmo)), object_id_(object_id) {}
++
++  uint64_t object_id() const { return object_id_; }
++  const zx::vmo& vmo() const { return vmo_; }
++
++ private:
++  zx::vmo vmo_;
++  uint64_t object_id_;
++};
++
++class MsdVirtioSemaphore : public msd::Semaphore {
++ public:
++  MsdVirtioSemaphore(zx::event event, uint64_t client_id)
++      : event_(std::move(event)), client_id_(client_id) {}
++
++  void Signal() { event_.signal(/*clear_mask=*/0, ZX_EVENT_SIGNALED); }
++  uint64_t client_id() const { return client_id_; }
++
++ private:
++  zx::event event_;
++  uint64_t client_id_;
++};
++
+ class MsdVirtioDriver : public msd::Driver {
+  public:
+   // msd::Driver implementation.
+   std::unique_ptr<msd::Device> MsdCreateDevice(msd::DeviceHandle* device_handle) override;
++  std::unique_ptr<msd::Buffer> MsdImportBuffer(zx::vmo vmo, uint64_t client_id) override;
++  magma_status_t MsdImportSemaphore(zx::handle handle, uint64_t client_id, uint64_t flags,
++                                    std::unique_ptr<msd::Semaphore>* out) override;
+ };
+ 
+ #endif  // MSD_VIRTIO_DRIVER_H
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.cc b/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.cc
+index 2ceecc75ff3..bf3b6f11246 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.cc
++++ b/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.cc
+@@ -45,3 +45,25 @@ zx::result<> VirtioGpuControlFidl::SendHardwareCommand(
+   callback(cpp20::span<uint8_t>(response->response.data(), response->response.size()));
+   return zx::ok();
+ }
++
++zx::result<zx::vmo> VirtioGpuControlFidl::GetSharedMemoryVmo() {
++  auto wire_result = control_->GetSharedMemoryVmo();
++  if (!wire_result.ok()) {
++    return zx::error(wire_result.status());
++  }
++  if (wire_result->is_error()) {
++    return zx::error(wire_result->error_value());
++  }
++  return zx::ok(std::move(wire_result->value()->vmo));
++}
++
++zx::result<zx::bti> VirtioGpuControlFidl::GetBti() {
++  auto wire_result = control_->GetBti();
++  if (!wire_result.ok()) {
++    return zx::error(wire_result.status());
++  }
++  if (wire_result->is_error()) {
++    return zx::error(wire_result->error_value());
++  }
++  return zx::ok(std::move(wire_result->value()->bti));
++}
+diff --git a/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.h b/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.h
+index cda40be8f27..6c2f1fccba7 100644
+--- a/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.h
++++ b/src/graphics/drivers/msd-virtio-gpu/src/virtio_gpu_control.h
+@@ -8,6 +8,9 @@
+ #include <fidl/fuchsia.gpu.virtio/cpp/wire.h>
+ #include <lib/driver/incoming/cpp/namespace.h>
+ #include <lib/magma_service/msd.h>
++#include <lib/zx/bti.h>
++#include <lib/zx/result.h>
++#include <lib/zx/vmo.h>
+ 
+ struct msd::DeviceHandle {};
+ 
+@@ -19,6 +22,10 @@ class VirtioGpuControl : public msd::DeviceHandle {
+ 
+   virtual zx::result<> SendHardwareCommand(cpp20::span<uint8_t> request,
+                                            std::function<void(cpp20::span<uint8_t>)> callback) = 0;
++
++  virtual zx::result<zx::vmo> GetSharedMemoryVmo() { return zx::error(ZX_ERR_NOT_SUPPORTED); }
++
++  virtual zx::result<zx::bti> GetBti() { return zx::error(ZX_ERR_NOT_SUPPORTED); }
+ };
+ 
+ class VirtioGpuControlFidl : public VirtioGpuControl {
+@@ -28,6 +35,8 @@ class VirtioGpuControlFidl : public VirtioGpuControl {
+   uint64_t GetCapabilitySetLimit() override;
+   zx::result<> SendHardwareCommand(cpp20::span<uint8_t> request,
+                                    std::function<void(cpp20::span<uint8_t>)> callback) override;
++  zx::result<zx::vmo> GetSharedMemoryVmo() override;
++  zx::result<zx::bti> GetBti() override;
+ 
+  private:
+   fidl::WireSyncClient<fuchsia_gpu_virtio::GpuControl> control_;
+diff --git a/src/graphics/lib/goldfish-vulkan/gnbuild/metadata.json b/src/graphics/lib/goldfish-vulkan/gnbuild/metadata.json
+old mode 100644
+new mode 100755
+diff --git a/src/graphics/lib/virtio/virtio-abi.cc b/src/graphics/lib/virtio/virtio-abi.cc
+index 97ce66b2a03..184999983be 100644
+--- a/src/graphics/lib/virtio/virtio-abi.cc
++++ b/src/graphics/lib/virtio/virtio-abi.cc
+@@ -50,6 +50,36 @@ const char* ControlTypeToString(ControlType type) {
+     case ControlType::kSetScanoutBlobCommand:
+       return "Command: SetScanoutBlob";
+ 
++    case ControlType::kCtxCreateCommand:
++      return "Command: CtxCreate";
++
++    case ControlType::kCtxDestroyCommand:
++      return "Command: CtxDestroy";
++
++    case ControlType::kCtxAttachResourceCommand:
++      return "Command: CtxAttachResource";
++
++    case ControlType::kCtxDetachResourceCommand:
++      return "Command: CtxDetachResource";
++
++    case ControlType::kResourceCreate3DCommand:
++      return "Command: ResourceCreate3D";
++
++    case ControlType::kTransferToHost3DCommand:
++      return "Command: TransferToHost3D";
++
++    case ControlType::kTransferFromHost3DCommand:
++      return "Command: TransferFromHost3D";
++
++    case ControlType::kSubmit3DCommand:
++      return "Command: Submit3D";
++
++    case ControlType::kResourceMapBlobCommand:
++      return "Command: ResourceMapBlob";
++
++    case ControlType::kResourceUnmapBlobCommand:
++      return "Command: ResourceUnmapBlob";
++
+     case ControlType::kEmptyResponse:
+       return "Response: Empty";
+ 
+diff --git a/src/graphics/lib/virtio/virtio-abi.h b/src/graphics/lib/virtio/virtio-abi.h
+index 7c042337e8b..3109ddbef38 100644
+--- a/src/graphics/lib/virtio/virtio-abi.h
++++ b/src/graphics/lib/virtio/virtio-abi.h
+@@ -177,6 +177,36 @@ enum class ControlType : uint32_t {
+   // VIRTIO_GPU_CMD_SET_SCANOUT_BLOB
+   kSetScanoutBlobCommand = 0x010d,
+ 
++  // VIRTIO_GPU_CMD_CTX_CREATE
++  kCtxCreateCommand = 0x0200,
++
++  // VIRTIO_GPU_CMD_CTX_DESTROY
++  kCtxDestroyCommand = 0x0201,
++
++  // VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE
++  kCtxAttachResourceCommand = 0x0202,
++
++  // VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE
++  kCtxDetachResourceCommand = 0x0203,
++
++  // VIRTIO_GPU_CMD_RESOURCE_CREATE_3D
++  kResourceCreate3DCommand = 0x0204,
++
++  // VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D
++  kTransferToHost3DCommand = 0x0205,
++
++  // VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D
++  kTransferFromHost3DCommand = 0x0206,
++
++  // VIRTIO_GPU_CMD_SUBMIT_3D
++  kSubmit3DCommand = 0x0207,
++
++  // VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB
++  kResourceMapBlobCommand = 0x0208,
++
++  // VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB
++  kResourceUnmapBlobCommand = 0x0209,
++
+   // Command encoded by `UpdateCursorCommand`.
+   //
+   // VIRTIO_GPU_CMD_UPDATE_CURSOR
+@@ -596,6 +626,92 @@ struct GetCapsetResponse {
+   uint8_t capset_data[];
+ };
+ 
++// VIRTIO_GPU_CMD_RESOURCE_UNREF
++struct DestroyResourceCommand {
++  ControlHeader header;
++  uint32_t resource_id;
++  uint32_t padding = 0;
++};
++
++// VIRTIO_GPU_CMD_CTX_CREATE
++struct CtxCreateCommand {
++  ControlHeader header;
++  uint32_t nlen = 0;
++  uint32_t context_init = 0;
++  char debug_name[64] = {};
++};
++
++// VIRTIO_GPU_CMD_CTX_DESTROY
++using CtxDestroyCommand = EmptyCommand;
++
++// VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE / VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE
++struct CtxResourceCommand {
++  ControlHeader header;
++  uint32_t resource_id;
++  uint32_t padding = 0;
++};
++
++// VIRTIO_GPU_CMD_SUBMIT_3D header (followed immediately by `size` command bytes).
++struct Submit3DCommandHeader {
++  ControlHeader header;
++  uint32_t size;
++  uint32_t padding = 0;
++};
++
++// VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB
++struct ResourceMapBlobCommand {
++  ControlHeader header;
++  uint32_t resource_id;
++  uint32_t padding = 0;
++  uint64_t offset;
++};
++
++// VIRTIO_GPU_RESP_OK_MAP_INFO
++struct MapInfoResponse {
++  ControlHeader header;
++  uint32_t map_info;
++  uint32_t padding = 0;
++};
++
++// VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB
++struct ResourceUnmapBlobCommand {
++  ControlHeader header;
++  uint32_t resource_id;
++  uint32_t padding = 0;
++};
++
++// struct virtio_gpu_box in virtio14 5.7.6.8
++struct Box3D {
++  uint32_t x = 0;
++  uint32_t y = 0;
++  uint32_t z = 0;
++  uint32_t w = 0;
++  uint32_t h = 0;
++  uint32_t d = 1;
++};
++
++// VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D / VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D
++struct Transfer3DCommand {
++  ControlHeader header;
++  Box3D box;
++  uint64_t offset = 0;
++  uint32_t resource_id = 0;
++  uint32_t level = 0;
++  uint32_t stride = 0;
++  uint32_t layer_stride = 0;
++};
++
++// VIRTIO_GPU_CMD_CREATE_BLOB header (followed immediately by `nr_entries` MemoryEntry items).
++struct CreateBlobResourceHeader {
++  ControlHeader header;
++  uint32_t resource_id;
++  uint32_t blob_mem;
++  uint32_t blob_flags;
++  uint32_t nr_entries = 0;
++  uint64_t blob_id = 0;
++  uint64_t size = 0;
++};
++
+ // struct virtio_gpu_cursor_pos in virtio14 5.7.6.10 "Device Operation: cursorq"
+ struct CursorPosition {
+   uint32_t scanout_id;
 diff --git a/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs b/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs
 index ff820c97529..fa9f3231b00 100644
 --- a/src/lib/assembly/platform_configuration/src/subsystems/graphics.rs
@@ -611,6 +2393,9 @@ index ff820c97529..fa9f3231b00 100644
              }
          }
  
+diff --git a/src/power/power-manager/node_config/base_node_config.json5 b/src/power/power-manager/node_config/base_node_config.json5
+old mode 100644
+new mode 100755
 diff --git a/src/security/policy/component_manager_policy_eng.json5 b/src/security/policy/component_manager_policy_eng.json5
 index 3af14dec218..e73f9916793 100644
 --- a/src/security/policy/component_manager_policy_eng.json5
@@ -842,6 +2627,36 @@ index 8bc29f9336c..edcf3e837b4 100644
  
   private:
    void ReceiveRelEvent(virtio_input_event_t* event);
+diff --git a/src/ui/lib/escher/vk/vulkan_device_queues.cc b/src/ui/lib/escher/vk/vulkan_device_queues.cc
+index 7a211caeeb8..5408a796f0b 100644
+--- a/src/ui/lib/escher/vk/vulkan_device_queues.cc
++++ b/src/ui/lib/escher/vk/vulkan_device_queues.cc
+@@ -252,7 +252,25 @@ SuitablePhysicalDeviceAndQueueFamilies FindSuitablePhysicalDeviceAndQueueFamilie
+   //     or compute core, yet support less extensions.
+   std::optional<Extensions> extensions;
+   {
++    // Prefer hardware / virtual GPU devices over CPU software renderers (e.g. llvmpipe).
++    std::stable_sort(physical_devices.begin(), physical_devices.end(),
++                     [](const vk::PhysicalDevice& a, const vk::PhysicalDevice& b) {
++                       const bool a_cpu =
++                           a.getProperties().deviceType == vk::PhysicalDeviceType::eCpu;
++                       const bool b_cpu =
++                           b.getProperties().deviceType == vk::PhysicalDeviceType::eCpu;
++                       return !a_cpu && b_cpu;
++                     });
+     for (auto& physical_device : physical_devices) {
++      auto props = physical_device.getProperties();
++      // Never downgrade from a suitable hardware/virtual GPU to a CPU software renderer
++      // (e.g. llvmpipe) just because the CPU renderer advertises an optional extension.
++      if (extensions && props.deviceType == vk::PhysicalDeviceType::eCpu &&
++          extensions->device.getProperties().deviceType != vk::PhysicalDeviceType::eCpu) {
++        break;
++      }
++      FX_LOGS(INFO) << "Inspecting Vulkan physical device: " << props.deviceName
++                    << " (type=" << vk::to_string(props.deviceType) << ")";
+       auto maybe_extensions =
+           GatherExtensions(physical_device, params.required_extension_names,
+                            params.desired_extension_names, instance->params().layer_names);
 diff --git a/src/ui/lib/scene_management/src/scene_manager.rs b/src/ui/lib/scene_management/src/scene_manager.rs
 index b03c6b146cd..b2e29934d32 100644
 --- a/src/ui/lib/scene_management/src/scene_manager.rs

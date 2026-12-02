@@ -76,11 +76,12 @@ while [[ $# -gt 0 ]]; do
     --tcg)        FORCE_TCG=1; shift ;;
     -h|--help)
       echo "Usage: $0 [--res WxH] [--fullscreen] [--vnc] [--gic2] [--tcg]"
-      echo "  --res WxH     Guest display resolution (default: 1600x1000; e.g. 1920x1200, 2560x1600)"
+      echo "  --res WxH     Guest display resolution (default: 1600x1000; try 1512x945 for 2x-scaled 14\" MBP)"
       echo "  --fullscreen  Start QEMU Cocoa window in fullscreen"
       echo "  --vnc         Run headless with VNC on 127.0.0.1:5900"
       echo "  --gic2        Use GICv2 instead of GICv3"
       echo "  --tcg         Force software TCG instead of HVF"
+      echo "Env overrides: HIRSEL_MEM (default 4096M), HIRSEL_CPUS (default min(host_cpus, 8)), HIRSEL_RES"
       exit 0
       ;;
     *) shift ;;
@@ -95,6 +96,17 @@ if [[ -z "$XRES" || -z "$YRES" || "$XRES" == "$RES" ]]; then
 fi
 
 MEM="${HIRSEL_MEM:-4096M}"
+DEFAULT_CPUS=4
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" && "$FORCE_TCG" == "0" ]]; then
+  HOST_CPUS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  if [[ "$HOST_CPUS" -gt 8 ]]; then
+    DEFAULT_CPUS=8
+  elif [[ "$HOST_CPUS" -gt 4 ]]; then
+    DEFAULT_CPUS="$HOST_CPUS"
+  fi
+fi
+CPUS="${HIRSEL_CPUS:-${DEFAULT_CPUS}}"
+
 EXTRA_KARGS=""
 if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" && "$FORCE_TCG" == "0" ]]; then
   MACHINE_ARGS=(-machine "virt,gic-version=${GIC_VER},highmem-ecam=off")
@@ -108,7 +120,7 @@ else
   fi
 fi
 
-echo "=== Booting Hirsel-OS Desktop (ARM64, ${XRES}x${YRES}) ==="
+echo "=== Booting Hirsel-OS Desktop (ARM64, ${XRES}x${YRES}, ${CPUS} vCPUs, ${MEM}) ==="
 echo "  SSH Login   : ssh -p 2222 hirsel@127.0.0.1  (password: hirsel, or add ~/.ssh/id_ed25519.pub)"
 echo "  Control API : http://127.0.0.1:7780/_hirsel/state"
 echo "  Figments UI : http://127.0.0.1:7711/"
@@ -121,7 +133,7 @@ exec qemu-system-aarch64 \
   "${MACHINE_ARGS[@]}" \
   "${ACCEL_ARGS[@]}" \
   -m "${MEM}" \
-  -smp 4 \
+  -smp "${CPUS}" \
   -drive "file=${DISK},format=raw,if=none,id=vdisk,cache=writeback" \
   -object iothread,id=iothread0 \
   -device virtio-blk-pci,drive=vdisk,iothread=iothread0 \

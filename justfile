@@ -1211,6 +1211,14 @@ build-desktop-arm64:
     cp "{{root}}/hirsel-board/board.hirsel" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/hirsel_src/places/hirsel-board/"
     cp "{{root}}/hirsel-agent/planner.hirsel" "{{fuchsia}}/products/hirsel_desktop/hirsel_session/hirsel_src/places/hirsel-agent/"
     cd "{{fuchsia}}"
+    if git apply --check "{{root}}/patches/fuchsia-hirsel-desktop.patch" 2>/dev/null; then
+      git apply "{{root}}/patches/fuchsia-hirsel-desktop.patch"
+    fi
+    if [[ -d "{{fuchsia}}/third_party/gfxstream/src" ]]; then
+      if git -C "{{fuchsia}}/third_party/gfxstream/src" apply --check "{{root}}/patches/gfxstream-fuchsia-virtio-gpu.patch" 2>/dev/null; then
+        git -C "{{fuchsia}}/third_party/gfxstream/src" apply "{{root}}/patches/gfxstream-fuchsia-virtio-gpu.patch"
+      fi
+    fi
     if [[ ! -f "out/hirsel-desktop.arm64/args.gn" ]]; then
       ORIG_BUILD_DIR="$(cat .fx-build-dir 2>/dev/null || echo out/bringup.x64-balanced)"
       PATH="{{fuchsia}}/.jiri_root/bin:$PATH" fx --dir out/hirsel-desktop.arm64 set hirsel_desktop.arm64 --rbe-mode=off
@@ -1323,6 +1331,11 @@ build-desktop: build-wm build-js build-eval-x64 build-vm-host fetch-linux-kernel
     cd "{{fuchsia}}"
     if git apply --check "{{root}}/patches/fuchsia-hirsel-desktop.patch" 2>/dev/null; then
       git apply "{{root}}/patches/fuchsia-hirsel-desktop.patch"
+    fi
+    if [[ -d "{{fuchsia}}/third_party/gfxstream/src" ]]; then
+      if git -C "{{fuchsia}}/third_party/gfxstream/src" apply --check "{{root}}/patches/gfxstream-fuchsia-virtio-gpu.patch" 2>/dev/null; then
+        git -C "{{fuchsia}}/third_party/gfxstream/src" apply "{{root}}/patches/gfxstream-fuchsia-virtio-gpu.patch"
+      fi
     fi
     if [[ ! -f "out/hirsel-desktop.x64/args.gn" ]]; then
       ORIG_BUILD_DIR="$(cat .fx-build-dir 2>/dev/null || echo out/bringup.x64-balanced)"
